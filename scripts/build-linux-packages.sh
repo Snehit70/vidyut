@@ -41,6 +41,12 @@ if [[ ! -x "$relay_bin" ]]; then
   exit 1
 fi
 
+clip_bin="$repo_root/src-clip/target/release/vidyut-clip"
+if [[ ! -x "$clip_bin" ]]; then
+  echo "error: $clip_bin is missing. Run bun run build:clip first." >&2
+  exit 1
+fi
+
 stage="$repo_root/dist/linux-pkg"
 rm -rf "$stage"
 mkdir -p "$stage"
@@ -59,6 +65,7 @@ fi
 
 install -m 755 "$relay_bin" "$stage/vidyut-relay"
 install -m 755 "$shell_bin" "$stage/vidyut-shell"
+install -m 755 "$clip_bin" "$stage/vidyut-clip"
 install -m 755 "$repo_root/scripts/vidyut-send" "$stage/vidyut-send"
 install -m 755 "$repo_root/scripts/vidyut-transfer-history" "$stage/vidyut-transfer-history"
 

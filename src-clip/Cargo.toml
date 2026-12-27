@@ -1,0 +1,18 @@
+[package]
+name = "vidyut-clip"
+version = "0.1.0"
+description = "Puts an image on the Wayland clipboard before its PNG is ready"
+authors = ["Snehit"]
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+rustix = { version = "1", features = ["fs"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+lto = true
+strip = true

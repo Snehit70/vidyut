@@ -1,5 +1,6 @@
 import { spawn } from "bun";
 import type { PayloadType } from "../shared/wire";
+import type { OfferImage } from "./clip-helper";
 import { djpegArgs, pngFromPpm, readSimpleJpeg } from "./jpeg-to-png";
 
 export interface ClipboardPayload {
@@ -38,6 +39,19 @@ export interface RunOptions {
   timeoutMs?: number;
 }
 
+/** What a write put on the clipboard. */
+export interface WrittenClipboard extends ClipboardPayload {
+  /** The PNG that joins the image once converted; undefined if that failed. */
+  png?: Promise<Uint8Array | undefined>;
+}
+
+/**
+ * Offered next to an incoming image, so the change the write provokes is
+ * recognised without reading it back. `INCOMING_MARKER` in src-clip/src/main.rs
+ * is the same string.
+ */
+const incomingMarkerMime = "application/x-vidyut-incoming";
+
 /** Default bound for wl-paste / wl-copy. A stuck owner must not hang the relay. */
 export const defaultClipboardProcessTimeoutMs = 5_000;
 
@@ -65,7 +79,7 @@ export interface ClipboardAdapter {
    * that was replaced while it was converted or queued must not land on top of
    * the newer one.
    */
-  write(payload: ClipboardPayload, isCurrent?: () => boolean): Promise<ClipboardPayload | void>;
+  write(payload: ClipboardPayload, isCurrent?: () => boolean): Promise<WrittenClipboard | void>;
   watch(
     onChange: () => void | Promise<void>,
     onReady?: () => void,
@@ -81,7 +95,14 @@ const supportedMimeTypes: Array<{ mime: string; type: PayloadType }> = [
   { mime: "text/plain;charset=utf-8", type: "text" },
 ];
 
-export function createWaylandClipboardAdapter(runner: ProcessRunner = new BunProcessRunner()): ClipboardAdapter {
+/**
+ * With `offerImage`, a JPEG is on the clipboard as soon as it arrives and its
+ * PNG follows. Without it, or when it fails, the PNG is made first.
+ */
+export function createWaylandClipboardAdapter(
+  runner: ProcessRunner = new BunProcessRunner(),
+  offerImage?: OfferImage,
+): ClipboardAdapter {
   // One Wayland clipboard tool at a time. Concurrent wl-paste + wl-copy can
   // deadlock on the data-control device, which freezes both sync directions.
   let tail: Promise<unknown> = Promise.resolve();
@@ -98,10 +119,27 @@ export function createWaylandClipboardAdapter(runner: ProcessRunner = new BunPro
     async write(payload, isCurrent = () => true) {
       // The conversion talks to no compositor, so it stays out of the queue:
       // a copy made on the laptop meanwhile is still read at once.
-      const image = await normalizeImageToPng(runner, payload);
-      return exclusive(async () =>
-        isCurrent() ? writeClipboard(runner, { type: payload.type, ...image }) : undefined,
-      );
+      const converting = normalizeImageToPng(runner, payload);
+      const writeWhenCurrent = (image: { mime: string; data: Uint8Array }) =>
+        exclusive(async () =>
+          isCurrent() ? writeClipboard(runner, { type: payload.type, ...image }) : undefined,
+        );
+
+      if (offerImage && isJpeg(payload)) {
+        const jpeg = { mime: "image/jpeg", data: payload.data };
+        const png = converting.then((image) => (image.mime === "image/png" ? image.data : undefined));
+        const taken = await exclusive(async () => (isCurrent() ? offerImage(jpeg, png) : undefined));
+        if (taken === undefined) return undefined;
+        if (taken) {
+          void png.then((data) => {
+            // An offer whose PNG never comes would paste nothing in most apps.
+            if (!data) return writeWhenCurrent(jpeg);
+          }).catch(() => {});
+          return { type: payload.type, ...jpeg, png };
+        }
+      }
+
+      return writeWhenCurrent(await converting);
     },
     watch(onChange, onReady, onFailure) {
       // wl-paste --watch fires once immediately for the selection that already
@@ -141,6 +179,7 @@ async function readClipboard(runner: ProcessRunner): Promise<ClipboardPayload | 
     ensureProcessOk(typeList, "wl-paste --list-types");
   }
   const availableTypes = new Set(new TextDecoder().decode(typeList.stdout).split(/\r?\n/).filter(Boolean));
+  if (availableTypes.has(incomingMarkerMime)) return undefined;
   const selected = supportedMimeTypes.find((candidate) => availableTypes.has(candidate.mime));
   if (!selected) return undefined;
 
@@ -222,6 +261,11 @@ async function normalizeImageToPng(
     // magick missing or unspawnable — degrade to the raw write below.
   }
   return { mime: payload.mime, data: payload.data };
+}
+
+/** By content: a shared image can arrive as `image/*`. */
+function isJpeg({ type, data }: ClipboardPayload): boolean {
+  return type === "image" && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
 }
 
 /** Undefined when the image is not a plain JPEG or `djpeg` is missing or unhappy with it. */

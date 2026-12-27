@@ -2,6 +2,7 @@
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { createImageOffer } from "./clip-helper";
 import { BunProcessRunner, createWaylandClipboardAdapter } from "./clipboard";
 import { startClipboardSync, type ClipboardHealth } from "./clipboard-sync";
 import { ClipboardPause, withPause } from "./clipboard-pause";
@@ -150,7 +151,7 @@ await transferCoordinator.start();
 
 const stopClipboard = options.clipboard
   ? startClipboardSync({
-      clipboard: createWaylandClipboardAdapter(),
+      clipboard: createWaylandClipboardAdapter(new BunProcessRunner(), createImageOffer()),
       pool: relay.pool,
       pairingSecret,
       origin: config.deviceId,

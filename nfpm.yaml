@@ -24,6 +24,10 @@ contents:
     dst: /usr/bin/vidyut-shell
     file_info:
       mode: 0755
+  - src: dist/linux-pkg/vidyut-clip
+    dst: /usr/bin/vidyut-clip
+    file_info:
+      mode: 0755
   - src: dist/linux-pkg/vidyut-send
     dst: /usr/bin/vidyut-send
     file_info:

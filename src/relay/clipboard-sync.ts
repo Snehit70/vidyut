@@ -257,6 +257,17 @@ export function startClipboardSync(options: ClipboardSyncOptions): () => void {
       // An image re-encoded to PNG reads back as the PNG bytes, not ours.
       if (written && written.data !== data) echo.digests.add(contentDigest(written.data));
       echo.landedAt = options.now();
+      if (written?.png) {
+        void written.png.then((png) => {
+          if (!png) return;
+          echo.digests.add(contentDigest(png));
+          logger.info("clipboard_image_converted", {
+            nonce: frame.nonce,
+            frameTs: frame.ts,
+            e2eMs: options.now() - frame.ts,
+          });
+        });
+      }
     } catch (error) {
       forget();
       logger.error("clipboard_write_failed", {

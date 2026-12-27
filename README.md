@@ -44,7 +44,7 @@ Open the Vidyut desktop shell and scan the pairing QR there. `journalctl --user 
 
 A newer GitHub release is installed with `dnf` or `apt`. There is no auto-update. Open releases in the desktop shell is a GitHub link. It does not download binaries.
 
-Build packages from this tree with `bun run build:relay`, `bun run build:shell`, then `bash scripts/build-linux-packages.sh` (`nfpm.yaml`).
+Build packages from this tree with `bun run build:relay`, `bun run build:shell`, `bun run build:clip`, then `bash scripts/build-linux-packages.sh` (`nfpm.yaml`).
 
 ## Relay prerequisites
 
@@ -77,7 +77,7 @@ The relay refuses to start if the configured port is already in use. It also adv
 bun run install:relay
 ```
 
-That compiles `dist/vidyut-relay`, installs it to `~/.local/bin/`, enables the `systemd --user` unit, and starts it with your graphical session. It also installs Send with Vidyut for Dolphin and Nautilus. If you have already run `bun run build:shell`, it installs the Tauri desktop shell and autostart entry. The shell is a window and tray around `http://127.0.0.1:17321/`. It is not the Relay.
+That compiles `dist/vidyut-relay`, installs it to `~/.local/bin/`, enables the `systemd --user` unit, and starts it with your graphical session. It also installs Send with Vidyut for Dolphin and Nautilus. If you have already run `bun run build:shell`, it installs the Tauri desktop shell and autostart entry. After `bun run build:clip` it also installs `vidyut-clip`, which puts phone images on the clipboard sooner. The shell is a window and tray around `http://127.0.0.1:17321/`. It is not the Relay.
 
 See `docs/INSTALL.md` for the `.rpm`/`.deb` path, pairing in the desktop shell, firewall notes, and service commands.
 
@@ -101,4 +101,5 @@ bun run typecheck
 bun test
 bun run build:relay
 bun run build:shell
+bun run build:clip
 ```
