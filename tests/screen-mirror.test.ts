@@ -112,6 +112,8 @@ describe("screen player", () => {
 
     const ffplay = findScreenPlayer((command) => (command === "ffplay" ? "/usr/bin/ffplay" : null));
     expect(ffplay?.name).toBe("ffplay");
+    // At least the fastest rate the phone offers, or the window falls behind.
+    expect(ffplay?.command.join(" ")).toContain("-framerate 120");
     expect(ffplay?.env.SDL_APP_ID).toBe("vidyut-screen");
 
     expect(findScreenPlayer(() => null)).toBeUndefined();
