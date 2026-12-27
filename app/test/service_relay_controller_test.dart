@@ -509,6 +509,62 @@ void main() {
     expect(harness.clipboard.texts, ['sticky payload', 'fresh payload']);
   });
 
+  test('two copies made in the same millisecond both arrive', () async {
+    final harness = _Harness(pairing: pairing);
+    await harness.controller.start();
+    final transport = harness.transports.single;
+    transport.receive({'v': 1, 'kind': 'auth_ok'});
+
+    for (final text in ['first', 'second']) {
+      final frame = await _textFrame(text, origin: 'laptop', ts: 7);
+      transport.receive({'v': 1, 'kind': 'payload', 'frame': frame.toJson()});
+      await _waitUntil(() => harness.clipboard.texts.contains(text));
+    }
+
+    expect(harness.clipboard.texts, ['first', 'second']);
+  });
+
+  test('stop during a sync pass opens no connection', () async {
+    final settings = Completer<AppSettings>();
+    final harness = _Harness(
+      pairing: pairing,
+      loadSettings: () => settings.future,
+    );
+
+    final starting = harness.controller.start();
+    await _drain();
+    await harness.controller.stop();
+    settings.complete(const AppSettings());
+    await starting;
+    await _drain();
+
+    expect(harness.transports, isEmpty);
+  });
+
+  test('leaves the notification alone while the laptop stays away', () async {
+    final harness = _Harness(
+      pairing: pairing,
+      reconnectBackoff: const [Duration(milliseconds: 5)],
+    );
+    await harness.controller.start();
+    for (var attempt = 1; attempt <= 6; attempt++) {
+      await _waitUntil(() => harness.transports.length == attempt);
+      await _drain();
+      await harness.transports.last.drop();
+    }
+    await _waitUntil(() => harness.transports.length == 7);
+
+    // The first attempt and the first retry say "connecting"; later ones
+    // would only flicker.
+    expect(harness.notifications.map((n) => n.title), [
+      'Vidyut connecting',
+      'Vidyut offline',
+      'Vidyut connecting',
+      'Vidyut offline',
+    ]);
+    await harness.controller.stop();
+  });
+
   test('stop closes the connection', () async {
     final harness = _Harness(pairing: pairing);
 
@@ -601,6 +657,38 @@ void main() {
         logged(harness, 'Clipboard sync paused: auto-read text not sent.'),
         isTrue,
       );
+      expect(
+        transport.sent.where((message) => message['kind'] == 'publish'),
+        isEmpty,
+      );
+    });
+
+    test('drops a screenshot held for the next connect', () async {
+      final watcher = _FakeScreenshotWatcher();
+      final pushLogs = <Map<String, Object?>>[];
+      final harness = _Harness(
+        pairing: pairing,
+        screenshotWatcher: watcher,
+        pushController: ScreenshotPushController(
+          readImage: watcher.readImage,
+          crypto: PayloadCrypto(),
+          emit: pushLogs.add,
+        ),
+      );
+      await harness.controller.start();
+      watcher.emitEvent(_screenshotEvent(id: 44));
+      await _waitUntil(
+        () => pushLogs.any(
+          (m) => (m['message'] as String).startsWith('screenshot_held'),
+        ),
+      );
+
+      harness.clipboardPause = const PhoneClipboardPause.untilResumed();
+      await harness.controller.handleTaskData(serviceClipboardPauseCommand);
+      final transport = harness.transports.single;
+      transport.receive({'v': 1, 'kind': 'auth_ok'});
+      await _drain();
+
       expect(
         transport.sent.where((message) => message['kind'] == 'publish'),
         isEmpty,
@@ -852,6 +940,53 @@ void main() {
       expect(
         harness.emitted,
         contains(equals({'kind': 'status', 'status': 'connected'})),
+      );
+    });
+
+    test('watchdog leaves a connect still in progress alone', () async {
+      final harness = _Harness(
+        pairing: pairing,
+        watchdogInterval: const Duration(milliseconds: 30),
+      );
+      await harness.controller.start();
+
+      // The laptop has not answered yet, and several ticks go by.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      expect(harness.transports, hasLength(1));
+      await harness.controller.stop();
+    });
+
+    test('watchdog sleeps while connected and wakes on a drop', () async {
+      const interval = Duration(milliseconds: 37);
+      final watchdogs = <Timer>[];
+      await runZoned(
+        () async {
+          final harness = _Harness(
+            pairing: pairing,
+            watchdogInterval: interval,
+          );
+          await harness.controller.start();
+          harness.transports.single.receive({'v': 1, 'kind': 'auth_ok'});
+          await _waitUntil(
+            () =>
+                watchdogs.isNotEmpty &&
+                watchdogs.every((timer) => !timer.isActive),
+          );
+
+          await harness.transports.single.drop();
+          await _drain();
+          expect(watchdogs.where((timer) => timer.isActive), hasLength(1));
+          await harness.controller.stop();
+          expect(watchdogs.where((timer) => timer.isActive), isEmpty);
+        },
+        zoneSpecification: ZoneSpecification(
+          createPeriodicTimer: (self, parent, zone, period, callback) {
+            final timer = parent.createPeriodicTimer(zone, period, callback);
+            if (period == interval) watchdogs.add(timer);
+            return timer;
+          },
+        ),
       );
     });
 

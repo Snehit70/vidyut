@@ -260,6 +260,17 @@ void main() {
     expect(await repo.loadById('id-two'), 'two');
   });
 
+  test('keeps a replaced text in history without making it latest', () async {
+    final repo = ReceivedTextRepository(MemoryReceivedPayloadStorage());
+
+    await repo.saveLatest('new "quoted"\ntext', id: 'new');
+    await repo.saveToHistory('old', id: 'old');
+
+    expect(await repo.loadLatest(), 'new "quoted"\ntext');
+    expect(await repo.loadById('new'), 'new "quoted"\ntext');
+    expect(await repo.loadById('old'), 'old');
+  });
+
   test('bounds received text history by total payload bytes', () async {
     final repo = ReceivedTextRepository(MemoryReceivedPayloadStorage());
     final largeText = 'x' * (16 * 1024 * 1024);

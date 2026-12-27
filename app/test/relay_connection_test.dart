@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vidyut/src/pairing/pairing_code.dart';
@@ -462,6 +463,76 @@ void main() {
     expect((await errorEvent).code, 'payload_too_large');
   });
 
+  test('a connect that times out does not leave its socket open', () async {
+    // Accepts the connection and never answers the WebSocket upgrade.
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    final accepted = Completer<Socket>();
+    server.listen(accepted.complete);
+    final transport = WebSocketRelayTransport.connect(
+      PairingCode(host: '127.0.0.1', port: server.port, secret: 'secret'),
+      timeout: const Duration(milliseconds: 300),
+    );
+    final errors = <Object>[];
+    final done = Completer<void>();
+    transport.messages.listen(
+      (_) {},
+      onError: errors.add,
+      onDone: done.complete,
+    );
+
+    final socket = await accepted.future;
+    await done.future;
+    expect(errors.single, isA<TimeoutException>());
+
+    // Drains only once the phone has let go of the connection.
+    try {
+      await socket.drain<void>().timeout(const Duration(seconds: 5));
+    } on SocketException {
+      // A reset ends the connection just as well.
+    }
+    socket.destroy();
+  });
+
+  test('keeps wire order around a payload parsed on a worker', () async {
+    final transport = FakeRelayTransport();
+    final connection = RelayConnection(
+      pairing: const PairingCode(
+        host: '127.0.0.1',
+        port: 17321,
+        secret: 'pairing-secret',
+      ),
+      deviceId: 'phone',
+      transport: transport,
+    );
+    final seen = <String>[];
+    connection.payloads.listen((frame) => seen.add('payload'));
+    final acked = Completer<void>();
+    connection.acks.listen((_) {
+      seen.add('ack');
+      acked.complete();
+    });
+
+    await connection.start();
+    transport.receive({
+      'v': 1,
+      'kind': 'payload',
+      'frame': {
+        'v': 1,
+        'type': 'image',
+        'mime': 'image/png',
+        'origin': 'laptop',
+        'ts': 1,
+        'nonce': 'bm9uY2U=',
+        'payload': 'A' * (2 * 1024 * 1024),
+      },
+    });
+    transport.receive({'v': 1, 'kind': 'ack', 'ts': 2});
+    await acked.future;
+
+    expect(seen, ['payload', 'ack']);
+  });
+
   group('mutual auth', () {
     const secret = 'pairing-secret';
     const challenge = 'cmVsYXktY2hhbGxlbmdlLWJ5dGVz';
@@ -724,6 +795,38 @@ void main() {
 
       expect(statuses.last, ConnectionStatus.offline);
       expect(events.last.code, 'seal_failed');
+    });
+
+    test('never reports connected after the socket has closed', () async {
+      final connection = connect();
+      await connection.start();
+      transport.receive({
+        'v': 1,
+        'kind': 'hello',
+        'challenge': challenge,
+        'maxPayloadBytes': 4096,
+        'features': const ['relay_proof', 'sealed_control'],
+      });
+      await pumpEventQueue();
+      final proof = await createRelayProof(
+        pairingSecret: secret,
+        challenge: challenge,
+        clientChallenge: sent.single['clientChallenge'] as String,
+        sessionFeatures: const ['sealed_control'],
+        deviceId: 'phone',
+      );
+
+      // The close arrives while the proof is still being checked.
+      transport.receive({
+        'v': 1,
+        'kind': 'auth_ok',
+        'relayProof': proof,
+        'features': const ['sealed_control'],
+      });
+      unawaited(transport.endIncoming());
+      await pumpEventQueue();
+
+      expect(statuses, [ConnectionStatus.searching, ConnectionStatus.offline]);
     });
 
     test('refuses a relay whose proof does not verify', () async {

@@ -361,6 +361,78 @@ void main() {
     },
   );
 
+  test('writes the clipboard before storage has finished', () async {
+    final clipboard = FakeAndroidClipboard();
+    final notifier = FakePayloadNotifier();
+    final storage = GatedStorage();
+    final receiver = PayloadReceiver(
+      crypto: PayloadCrypto(),
+      clipboard: clipboard,
+      imageClipboard: FakeAndroidImageClipboard(),
+      notifier: notifier,
+      receivedTextRepository: ReceivedTextRepository(storage),
+      receivedImageRepository: imageRepository(storage),
+    );
+
+    final receiving = receiver.receive(
+      frame: await textFrame('quick', ts: 1800000400020),
+      pairingSecret: 'pairing-secret',
+    );
+    await clipboard.written.future;
+
+    // The receipt's tap copies from storage, so it has to wait.
+    await pumpEventQueue();
+    expect(clipboard.text, 'quick');
+    expect(notifier.textReceipts, isEmpty);
+
+    storage.gate.complete();
+    expect((await receiving).received, isTrue);
+    expect(notifier.textReceipts, hasLength(1));
+    expect(await ReceivedTextRepository(storage).loadLatest(), 'quick');
+  });
+
+  test('keeps a replaced copy for Activity but off the clipboard', () async {
+    final clipboard = FakeAndroidClipboard();
+    final imageClipboard = FakeAndroidImageClipboard();
+    final notifier = FakePayloadNotifier();
+    final storage = MemoryReceivedPayloadStorage();
+    final receiver = PayloadReceiver(
+      crypto: PayloadCrypto(),
+      clipboard: clipboard,
+      imageClipboard: imageClipboard,
+      notifier: notifier,
+      receivedTextRepository: ReceivedTextRepository(storage),
+      receivedImageRepository: imageRepository(storage),
+    );
+    final text = await textFrame('older', ts: 1800000400021);
+    final image = await imageFrame([1, 2], 'image/png', ts: 1800000400022);
+
+    for (final frame in [text, image]) {
+      final result = await receiver.receive(
+        frame: frame,
+        pairingSecret: 'pairing-secret',
+        superseded: () => true,
+      );
+      expect(result.received, isTrue);
+    }
+
+    expect(clipboard.text, isNull);
+    expect(imageClipboard.images, isEmpty);
+    expect(notifier.textReceipts, isEmpty);
+    expect(notifier.imageReceipts, isEmpty);
+    expect(await ReceivedTextRepository(storage).loadById(text.nonce), 'older');
+    expect(await imageRepository(storage).loadById(image.nonce), isNotNull);
+    expect(await ReceivedTextRepository(storage).loadLatest(), isNull);
+    expect(await imageRepository(storage).loadLatest(), isNull);
+  });
+
+  test('caps the excerpt without splitting a character', () {
+    expect(activityExcerpt('short'), 'short');
+    final capped = activityExcerpt('\u{1F600}' * 1000);
+    expect(capped.runes, hasLength(maxExcerptChars));
+    expect(capped.runes.toSet(), {0x1F600});
+  });
+
   test('reports a clear receive failure for a wrong pairing secret', () async {
     final storage = MemoryReceivedPayloadStorage();
     final receiver = PayloadReceiver(
@@ -476,14 +548,27 @@ void main() {
   });
 }
 
+/// Holds every write until [gate] completes, like secure storage on a phone.
+class GatedStorage extends MemoryReceivedPayloadStorage {
+  final gate = Completer<void>();
+
+  @override
+  Future<void> write(String key, String value) async {
+    await gate.future;
+    await super.write(key, value);
+  }
+}
+
 class FakeAndroidClipboard implements AndroidClipboard {
   String? text;
   String? html;
+  final written = Completer<void>();
 
   @override
   Future<void> writeText(String text, {String? html}) async {
     this.text = text;
     this.html = html;
+    if (!written.isCompleted) written.complete();
   }
 }
 
