@@ -44,11 +44,12 @@ class ImageProbe {
   }
 
   /// Whether a PNG or JPEG runs to its end marker. A file that is still being
-  /// written stops short of it. Other formats count as complete.
+  /// written, or still empty, stops short of it. False for other formats, which
+  /// cannot be told apart from an unfinished file.
   static bool isComplete(List<int> bytes) {
     if (_isPng(bytes)) return _endsWith(bytes, _pngEnd);
     if (_isJpeg(bytes)) return _endsWith(bytes, const [0xFF, 0xD9]);
-    return true;
+    return false;
   }
 
   /// The type and checksum of the empty IEND chunk.

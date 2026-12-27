@@ -71,4 +71,12 @@ void main() {
     expect(probe.width, 1);
     expect(probe.height, 1);
   });
+
+  test('tells a whole picture from one still being written', () {
+    expect(ImageProbe.isComplete(_jpeg1x1), isTrue);
+    for (var length = 0; length < _jpeg1x1.length; length++) {
+      expect(ImageProbe.isComplete(_jpeg1x1.sublist(0, length)), isFalse);
+    }
+    expect(ImageProbe.isComplete(_png1x1), isFalse);
+  });
 }

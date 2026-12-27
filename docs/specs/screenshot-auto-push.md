@@ -51,9 +51,12 @@ for MIUI indexing lag.**
   the event fires, but MIUI's scanner has been observed to publish rows ahead of stable reads
   (research Q1). After the third failure the screenshot is skipped with
   `screenshot_skipped{reason: read_failed}` — the share sheet remains the fallback.
-- **Unfinished files:** a PNG or JPEG without its end marker is read again every 300ms
-  until it is complete or has stopped growing. These reads do not use up the three attempts. A
-  file still growing after 15 reads is dropped with `reason: read_failed`.
+- **Unfinished files:** the row can appear before the picture is written. A file that is empty, or
+  has no PNG or JPEG end marker, is read again after 40ms, then up to 160ms apart while it stays the
+  same, until it is complete. One that is not empty and has not changed for four reads in a row
+  (about 0.4s) is sent as it is, because some phones add their own data after the picture. These
+  reads do not use up the three attempts. A file still unfinished after 30 reads is dropped with
+  `reason: read_failed`.
 - **Size guard before reading:** the event's `sizeBytes` is checked against the cap (§3) so an
   oversized file is never pulled through the channel. `sizeBytes` can be 0/absent while MIUI
   is still indexing; a 0 means read anyway and re-check the actual byte length after.

@@ -196,7 +196,7 @@ void main() {
       () => harness.logs.contains('screenshot_skipped id=5 reason=read_failed'),
     );
 
-    expect(calls, 15);
+    expect(calls, 30);
     expect(harness.published, isEmpty);
   });
 
@@ -214,8 +214,30 @@ void main() {
     harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
     await _waitUntil(() => harness.published.length == 1);
 
-    // Read once more to see that it stopped growing, and no further.
-    expect(calls, 2);
+    // Four more reads to see that it stopped growing, and no further.
+    expect(calls, 5);
+  });
+
+  test('never sends a screenshot that is still empty', () async {
+    var calls = 0;
+    var sent = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return calls < 10 ? Uint8List(0) : _bytes();
+      },
+      persistPreview: ({required id, required bytes, required mime}) async {
+        sent = bytes.length;
+        return null;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    expect(calls, 10);
+    expect(sent, _bytes().length);
   });
 
   test('skips with read_failed after three failed attempts', () async {
@@ -451,8 +473,9 @@ Future<void> _waitUntil(
   }
 }
 
+/// A whole JPEG as far as its first and last bytes go.
 Uint8List _bytes({int length = 64}) =>
-    Uint8List.fromList(List.filled(length, 7));
+    Uint8List.fromList([0xFF, 0xD8, ...List.filled(length - 4, 7), 0xFF, 0xD9]);
 
 ScreenshotEvent _event({
   required int id,
@@ -485,6 +508,7 @@ class _Harness {
       persistPreview: persistPreview,
       // Fast retries keep the read_failed test quick.
       readRetryDelay: const Duration(milliseconds: 5),
+      unfinishedReadDelay: const Duration(milliseconds: 1),
     );
   }
 
