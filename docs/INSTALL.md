@@ -71,6 +71,7 @@ releases on that page is a GitHub link, nothing more.
 ```bash
 bun run build:relay
 bun run build:shell
+bun run build:clip
 bash scripts/build-linux-packages.sh
 ```
 

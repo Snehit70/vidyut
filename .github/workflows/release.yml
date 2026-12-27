@@ -148,6 +148,7 @@ jobs:
           echo "build_number=$NEW_BUILD" >> "$GITHUB_OUTPUT"
           echo "arm64_version_code=$((2000 + NEW_BUILD))" >> "$GITHUB_OUTPUT"
           echo "relay_name=vidyut-relay-$NEW_NAME-linux-x64" >> "$GITHUB_OUTPUT"
+          echo "clip_name=vidyut-clip-$NEW_NAME-linux-x64" >> "$GITHUB_OUTPUT"
           echo "Bumped $CURRENT_NAME+$CURRENT_BUILD -> $NEW_NAME+$NEW_BUILD"
 
       - name: Setup Bun
@@ -161,6 +162,12 @@ jobs:
           # TS7 (7.0.2) is younger than Bun's 7-day release-age gate; drop this override once it ages past 2026-07-15.
           bun install --frozen-lockfile --minimum-release-age=0
           bun run build:relay
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build clipboard helper
+        run: bun run build:clip
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -293,8 +300,10 @@ jobs:
           cp app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
              "release-artifacts/${{ steps.version.outputs.apk_name }}"
           cp dist/vidyut-relay "release-artifacts/${{ steps.version.outputs.relay_name }}"
+          cp src-clip/target/release/vidyut-clip "release-artifacts/${{ steps.version.outputs.clip_name }}"
           (cd release-artifacts && sha256sum "${{ steps.version.outputs.apk_name }}" > "${{ steps.version.outputs.apk_name }}.sha256")
           (cd release-artifacts && sha256sum "${{ steps.version.outputs.relay_name }}" > "${{ steps.version.outputs.relay_name }}.sha256")
+          (cd release-artifacts && sha256sum "${{ steps.version.outputs.clip_name }}" > "${{ steps.version.outputs.clip_name }}.sha256")
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4

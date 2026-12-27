@@ -3,7 +3,10 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256Hex } from "../src/shared/transfer-crypto";
-import type { TransferControlMessage } from "../src/shared/wire";
+import {
+  unknownTransferSha256,
+  type TransferControlMessage,
+} from "../src/shared/wire";
 import { TransferCoordinator } from "../src/transfer/transfer-coordinator";
 import { TransferQueue } from "../src/transfer/transfer-queue";
 import {
@@ -144,6 +147,44 @@ describe("transfer coordinator", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  test("offers an accepted download again to the same phone after a restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-restart-"));
+    const path = join(dir, "report.pdf");
+    await writeFile(path, new Uint8Array([1, 2]));
+    const queue = await memoryQueue();
+    const controls: TransferControlMessage[] = [];
+    const options = {
+      queue,
+      destinationDirectory: join(dir, "downloads"),
+      maxFileBytes: 1024,
+      publishControl: (message: TransferControlMessage) => controls.push(message),
+    };
+    const offer = await new TransferCoordinator(options).enqueueLaptopFiles([path]);
+    const accept = {
+      v: 1 as const,
+      kind: "transfer_accept" as const,
+      transferId: offer.transferId,
+      fileId: offer.files[0]!.fileId,
+      confirmedOffset: 0,
+    };
+    await new TransferCoordinator(options).handleControl(accept, "phone");
+
+    // The new relay never saw the phone disconnect, so the file is still active.
+    const restarted = new TransferCoordinator(options);
+    controls.length = 0;
+    await restarted.handleDeviceConnected("other-phone");
+    expect(controls).toEqual([]);
+    await restarted.handleDeviceConnected("phone");
+    expect(controls).toEqual([{ v: 1, kind: "transfer_offer", offer }]);
+
+    await restarted.handleControl({ ...accept, confirmedOffset: 1 }, "phone");
+    expect(queue.snapshot().batches[0]!.files[0]).toMatchObject({
+      status: "active",
+      confirmedOffset: 1,
+    });
+    await rm(dir, { recursive: true, force: true });
+  });
+
   test("accepts a phone offer after size and storage checks", async () => {
     const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-receive-"));
     const queue = await memoryQueue();
@@ -267,6 +308,219 @@ describe("transfer coordinator", () => {
     );
     expect(queue.snapshot().batches[0]!.files[0]!.status).toBe("cancelled");
     await expect(stat(partialPath)).rejects.toThrow();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("ignores progress the phone sent before it heard a file stopped", async () => {
+    const queue = await memoryQueue();
+    const coordinator = new TransferCoordinator({
+      queue,
+      destinationDirectory: tmpdir(),
+      maxFileBytes: 1024,
+      availableBytes: async () => 2048,
+      publishControl: () => undefined,
+    });
+    const { transferId, files } = await queue.enqueue({
+      direction: "laptop_to_phone",
+      origin: "laptop",
+      files: [{
+        filename: "report.bin",
+        mime: "application/octet-stream",
+        size: 9,
+        lastModifiedMs: 1_753_689_500_000,
+        sha256: "a".repeat(64),
+        sourcePath: "/tmp/report.bin",
+      }],
+    });
+    const fileId = files[0]!.fileId;
+    await queue.claimNext();
+    const progress = (confirmedOffset: number) =>
+      coordinator.handleControl(
+        { v: 1, kind: "transfer_progress", transferId, fileId, confirmedOffset },
+        "phone",
+      );
+
+    await progress(6);
+    await progress(3);
+    expect(queue.file(transferId, fileId)!.confirmedOffset).toBe(6);
+
+    await queue.cancel(transferId, fileId);
+    await progress(8);
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_accept", transferId, fileId, confirmedOffset: 8 },
+      "phone",
+    );
+    expect(queue.file(transferId, fileId)).toMatchObject({ status: "cancelled" });
+  });
+
+  test("cancelling a whole paused batch drops the partial and its progress", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-cancel-"));
+    const queue = await memoryQueue();
+    const sessions = new ReceiverProgressSessions({ now: () => 100 });
+    const coordinator = new TransferCoordinator({
+      queue,
+      destinationDirectory: dir,
+      maxFileBytes: 1024,
+      availableBytes: async () => 2048,
+      publishControl: () => undefined,
+      progressSessions: sessions,
+    });
+    const offer = {
+      transferId: "transfer_cancel_1234",
+      batchId: "batch_cancel_123456",
+      origin: "phone",
+      direction: "phone_to_laptop" as const,
+      createdAtMs: 1_753_689_600_000,
+      files: [{
+        fileId: "file_cancel_123456",
+        filename: "report.bin",
+        mime: "application/octet-stream",
+        size: 6,
+        lastModifiedMs: 1_753_689_500_000,
+        sha256: "a".repeat(64),
+      }],
+    };
+    const { transferId } = offer;
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_offer", offer },
+      "phone",
+    );
+    const file = queue.snapshot().batches[0]!.files[0]!;
+    const partialPath = partialPathFor(file.destinationPath!, file.fileId);
+    await writeFile(partialPath, new Uint8Array([1, 2]));
+    sessions.sessionFor(transferId, file).markAccepted(2);
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_pause", transferId },
+      "phone",
+    );
+
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_cancel", transferId },
+      "phone",
+    );
+
+    expect(queue.snapshot().batches[0]!.status).toBe("cancelled");
+    await expect(stat(partialPath)).rejects.toThrow();
+    // A retry starts from zero, so nothing may still claim two bytes.
+    expect(sessions.liveAcceptedOffset(transferId, file.fileId, 0)).toBe(0);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("a disconnect ends the transfer even when its partial is gone", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-gone-"));
+    const queue = await memoryQueue();
+    const sessions = new ReceiverProgressSessions({ now: () => 100 });
+    const controls: TransferControlMessage[] = [];
+    const coordinator = new TransferCoordinator({
+      queue,
+      destinationDirectory: dir,
+      maxFileBytes: 1024,
+      availableBytes: async () => 2048,
+      publishControl: (message) => controls.push(message),
+      progressSessions: sessions,
+    });
+    await coordinator.handleControl(
+      {
+        v: 1,
+        kind: "transfer_offer",
+        offer: {
+          transferId: "transfer_gone_123456",
+          batchId: "batch_gone_12345678",
+          origin: "phone",
+          direction: "phone_to_laptop",
+          createdAtMs: 1_753_689_600_000,
+          files: [{
+            fileId: "file_gone_123456789",
+            filename: "report.bin",
+            mime: "application/octet-stream",
+            size: 6,
+            lastModifiedMs: 1_753_689_500_000,
+            sha256: "a".repeat(64),
+          }],
+        },
+      },
+      "phone",
+    );
+    const file = queue.snapshot().batches[0]!.files[0]!;
+    // Bytes were accepted, and then the user deleted the partial file.
+    sessions.sessionFor("transfer_gone_123456", file).markAccepted(2);
+
+    await coordinator.handleDeviceDisconnected("phone");
+
+    expect(queue.snapshot().batches[0]!.files[0]!).toMatchObject({
+      status: "failed",
+      errorCode: "peer_disconnected",
+    });
+    expect(controls.at(-1)).toMatchObject({
+      kind: "transfer_file_failed",
+      code: "peer_disconnected",
+    });
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("answers a repeated deferred offer with the digest it verified", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-deferred-"));
+    const queue = await memoryQueue();
+    const controls: TransferControlMessage[] = [];
+    const coordinator = new TransferCoordinator({
+      queue,
+      destinationDirectory: dir,
+      maxFileBytes: 1024,
+      availableBytes: async () => 2048,
+      publishControl: (message) => controls.push(message),
+    });
+    const offer = {
+      transferId: "transfer_deferred_1234",
+      batchId: "batch_deferred_123456",
+      origin: "phone",
+      direction: "phone_to_laptop" as const,
+      createdAtMs: 1_753_689_600_000,
+      files: [{
+        fileId: "file_deferred_123456",
+        filename: "report.bin",
+        mime: "application/octet-stream",
+        size: 6,
+        lastModifiedMs: 1_753_689_500_000,
+        sha256: unknownTransferSha256,
+      }],
+    };
+    const { transferId } = offer;
+    const { fileId } = offer.files[0]!;
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_offer", offer },
+      "phone",
+    );
+    await queue.confirmProgress(transferId, fileId, 6);
+    const digest = "c".repeat(64);
+    await queue.complete(transferId, fileId, digest);
+
+    // The phone never saw the last response, so it still offers the placeholder.
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_offer", offer },
+      "phone",
+    );
+
+    expect(controls.at(-1)).toEqual({
+      v: 1,
+      kind: "transfer_file_complete",
+      transferId,
+      fileId,
+      sha256: digest,
+    });
+    // A different real digest is still another file.
+    await expect(
+      coordinator.handleControl(
+        {
+          v: 1,
+          kind: "transfer_offer",
+          offer: {
+            ...offer,
+            files: [{ ...offer.files[0]!, sha256: "d".repeat(64) }],
+          },
+        },
+        "phone",
+      ),
+    ).rejects.toThrow(/conflicts/);
     await rm(dir, { recursive: true, force: true });
   });
 

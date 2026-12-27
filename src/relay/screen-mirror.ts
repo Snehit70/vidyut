@@ -150,8 +150,10 @@ export function findScreenPlayer(
         "-autoexit",
         "-f",
         "h264",
+        // Raw H.264 carries no times, so ffplay paces it by this. Set lower
+        // than the phone's rate (30, 60 or 120), the window falls behind.
         "-framerate",
-        "30",
+        "120",
         "-i",
         "pipe:0",
       ],

@@ -19,6 +19,11 @@ description = "Open the GitHub Releases page for a newer package."
 commands.allow = ["open_releases"]
 
 [[permission]]
+identifier = "allow-quit-shell"
+description = "Quit the desktop shell. The Relay keeps running."
+commands.allow = ["quit_shell"]
+
+[[permission]]
 identifier = "allow-relay-ui"
 description = "Read the loopback Relay UI URL, including a non-default port from relay.json."
 commands.allow = ["relay_ui"]

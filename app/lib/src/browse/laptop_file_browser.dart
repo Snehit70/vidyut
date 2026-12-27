@@ -144,6 +144,9 @@ class LaptopFileBrowser implements LaptopFiles {
   final _pending = <String, Completer<Map<String, Object?>>>{};
   Future<RelayConnection>? _connecting;
   RelayConnection? _connection;
+
+  /// The connection still being made, so leaving meanwhile can close it.
+  RelayConnection? _opening;
   final _subscriptions = <StreamSubscription<Object?>>[];
   bool _closed = false;
 
@@ -251,7 +254,7 @@ class LaptopFileBrowser implements LaptopFiles {
   @override
   Future<void> close() async {
     _closed = true;
-    final connection = _connection;
+    final connection = _connection ?? _opening;
     _drop(const BrowseFailure('closed', 'Browsing was closed.'));
     await connection?.close();
   }
@@ -297,7 +300,15 @@ class LaptopFileBrowser implements LaptopFiles {
   }
 
   Future<RelayConnection> _open() async {
-    final connection = connectionFactory(pairing);
+    final RelayConnection connection;
+    try {
+      connection = connectionFactory(pairing);
+    } on Object {
+      // An address that cannot even be dialled. The screen only knows how to
+      // show a BrowseFailure.
+      throw _offline;
+    }
+    _opening = connection;
     final settled = Completer<bool>();
     _subscriptions
       ..add(
@@ -340,6 +351,8 @@ class LaptopFileBrowser implements LaptopFiles {
       _subscriptions.clear();
       unawaited(connection.close());
       rethrow;
+    } finally {
+      if (identical(_opening, connection)) _opening = null;
     }
   }
 

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   decryptTransferChunk,
   encryptTransferChunk,
@@ -53,6 +53,42 @@ describe("transfer chunk crypto", () => {
         "pairing-secret",
       ),
     ).rejects.toThrow(/byte count/);
+  });
+
+  test("derives again after a failure, and forgets the least used transfer", async () => {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(32),
+      "AES-GCM",
+      false,
+      ["encrypt", "decrypt"],
+    );
+    const derive = spyOn(crypto.subtle, "deriveKey");
+    const encrypt = (transferId: string) =>
+      encryptTransferChunk(
+        { ...metadata, transferId },
+        new Uint8Array(5),
+        "pairing-secret",
+      );
+    try {
+      derive.mockRejectedValueOnce(new Error("out of memory"));
+      await expect(encrypt("transfer_cache_0")).rejects.toThrow("out of memory");
+      derive.mockResolvedValue(key);
+      await encrypt("transfer_cache_0");
+      expect(derive).toHaveBeenCalledTimes(2);
+
+      for (let index = 1; index <= 8; index += 1) {
+        await encrypt("transfer_cache_0");
+        await encrypt(`transfer_cache_${index}`);
+      }
+      expect(derive).toHaveBeenCalledTimes(10);
+      await encrypt("transfer_cache_0");
+      expect(derive).toHaveBeenCalledTimes(10);
+      await encrypt("transfer_cache_1");
+      expect(derive).toHaveBeenCalledTimes(11);
+    } finally {
+      derive.mockRestore();
+    }
   });
 
   test("produces a lowercase whole-file SHA-256", async () => {

@@ -54,6 +54,7 @@ class ScreenMirrorStarter {
     required this.pairing,
     required this.connectionFactory,
     ScreenMirror? mirror,
+    this.frameRate = 30,
     this.connectTimeout = const Duration(seconds: 10),
     this.replyTimeout = const Duration(seconds: 10),
     this.startTimeout = const Duration(seconds: 15),
@@ -62,6 +63,9 @@ class ScreenMirrorStarter {
   final PairingCode pairing;
   final TransferRelayConnectionFactory connectionFactory;
   final ScreenMirror mirror;
+
+  /// The most frames a second to send.
+  final int frameRate;
   final Duration connectTimeout;
   final Duration replyTimeout;
   final Duration startTimeout;
@@ -104,7 +108,7 @@ class ScreenMirrorStarter {
       onTimeout: () =>
           const ScreenMirrorFailed('The screen mirror did not start.'),
     );
-    await mirror.start(url: url, key: key);
+    await mirror.start(url: url, key: key, frameRate: frameRate);
     return switch (await first) {
       ScreenMirrorStreaming() => const ScreenMirrorShowing(),
       ScreenMirrorFailed(:final message) => ScreenMirrorProblem(message),

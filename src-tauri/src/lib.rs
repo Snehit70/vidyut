@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -18,6 +18,12 @@ const DEFAULT_RELAY_PORT: u16 = 17321;
 const RELAY_UNIT: &str = "vidyut-relay.service";
 const TRAY_ID: &str = "vidyut-tray";
 const HEALTH_POLL_MS: u64 = 4_000;
+/// The Relay holds a health read open for 15 s while nothing changes
+/// (`stateHoldMs` in src/relay/control-plane.ts). Past this it is stuck.
+const HEALTH_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const READ_TIMEOUT: Duration = Duration::from_secs(8);
+/// The Relay hashes every file before it answers, and several GB take minutes.
+const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(600);
 
 // Tray marks, pre-tinted from src-tauri/icons/icon.png with the state colours in
 // design/tokens.css. The tray is the only surface left visible all day, so it
@@ -69,14 +75,16 @@ impl Health {
     }
 }
 
-#[tauri::command]
+// Commands without `(async)` run on the event loop. These three wait on
+// systemd, a file dialog or the Relay, which froze the window and the tray.
+#[tauri::command(async)]
 fn start_relay(app: AppHandle) -> Result<(), String> {
     ensure_relay()?;
     navigate_to_ui(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_relay() -> Result<(), String> {
     systemctl("stop")?;
     Ok(())
@@ -89,7 +97,7 @@ fn quit_shell(app: AppHandle) {
     app.exit(0);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn pick_and_send_files(app: AppHandle) -> Result<usize, String> {
     send_files_from_dialog(&app)
 }
@@ -198,7 +206,11 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_window(app),
             "send" => {
-                let _ = send_files_from_dialog(app);
+                // Waits for the dialog and then the Relay, like "pause" below.
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let _ = send_files_from_dialog(&app);
+                });
             }
             "pause" => {
                 // A blocking HTTP round trip; keep it off the event loop.
@@ -230,41 +242,77 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Polls the Relay and keeps the tray honest. Hiding the window to the tray is
-/// the shell's normal state, so this is where health has to be legible: the
+/// Watches the Relay and keeps the tray honest. Hiding the window to the tray
+/// is the shell's normal state, so this is where health has to be legible: the
 /// window is usually closed.
+///
+/// Each read names the state it already has, and the Relay answers when that
+/// moves, so an idle laptop is not woken every few seconds. A Relay that dies
+/// drops the connection, which ends the read at once. A Relay too old to hold
+/// the read sends no `stateKey` and is polled.
 fn spawn_health_watch(app: &AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
         let mut last: Option<(Health, usize)> = None;
+        let mut seen: Option<String> = None;
         loop {
-            let current = read_health();
+            let asked = Instant::now();
+            let mut reading = read_state(seen.as_deref());
+            if reading.is_none() && seen.is_some() && asked.elapsed() < HEALTH_READ_TIMEOUT {
+                // It hung up on us, so this may only be a restart.
+                std::thread::sleep(Duration::from_secs(1));
+                reading = read_state(None);
+            }
+            let (current, key) = match reading {
+                Some((health, devices, key)) => ((health, devices), key),
+                None => (unreachable_health(), None),
+            };
             if last != Some(current) {
                 last = Some(current);
                 apply_tray_status(&handle, current.0, current.1);
             }
-            std::thread::sleep(Duration::from_millis(HEALTH_POLL_MS));
+            let held = key.is_some() && (key != seen || asked.elapsed() > Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(if held { 200 } else { HEALTH_POLL_MS }));
+            seen = key;
         }
     });
 }
 
-fn read_health() -> (Health, usize) {
-    if !relay_is_up() {
-        // Distinguish "the user stopped it" from "it is not answering": they
-        // need different actions, and a stopped unit is not a fault.
-        return if relay_unit_is_active() {
-            (Health::Down, 0)
-        } else {
-            (Health::Stopped, 0)
-        };
+/// Distinguishes "the user stopped it" from "it is not answering": they need
+/// different actions, and a stopped unit is not a fault.
+fn unreachable_health() -> (Health, usize) {
+    if relay_unit_is_active() {
+        (Health::Down, 0)
+    } else {
+        (Health::Stopped, 0)
     }
-    let Ok(response) = http_exchange("GET", "/control/v1/state", None) else {
-        return (Health::Down, 0);
-    };
-    let Some(body) = response_body(&response) else {
-        return (Health::Down, 0);
-    };
-    health_from_state(body).unwrap_or((Health::Down, 0))
+}
+
+/// One health read, with the key to pass as `seen` next time.
+fn read_state(seen: Option<&str>) -> Option<(Health, usize, Option<String>)> {
+    let response = http_exchange("GET", &state_path(seen), None, HEALTH_READ_TIMEOUT).ok()?;
+    let body = response_body(&response)?;
+    let (health, devices) = health_from_state(body)?;
+    Some((health, devices, state_key(body)))
+}
+
+fn state_path(seen: Option<&str>) -> String {
+    match seen {
+        Some(key) => format!("/control/v1/state?seen={key}"),
+        None => "/control/v1/state".into(),
+    }
+}
+
+/// None from a Relay that cannot hold a read, or when the key is not one that
+/// can go into a request line as it is.
+fn state_key(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let key = value.get("stateKey")?.as_str()?;
+    let plain = !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':');
+    plain.then(|| key.to_owned())
 }
 
 /// Reads a `/control/v1/state` body. None when it is not JSON at all.
@@ -292,7 +340,7 @@ fn toggle_clipboard_pause() -> Option<(Health, usize)> {
     } else {
         ("/control/v1/clipboard/pause", r#"{"minutes":60}"#)
     };
-    let response = http_exchange("POST", path, Some(body.as_bytes())).ok()?;
+    let response = http_exchange("POST", path, Some(body.as_bytes()), READ_TIMEOUT).ok()?;
     health_from_state(response_body(&response)?)
 }
 
@@ -406,7 +454,7 @@ fn systemctl(action: &str) -> Result<(), String> {
 }
 
 fn relay_is_up() -> bool {
-    http_exchange("GET", "/health", None)
+    http_exchange("GET", "/health", None, READ_TIMEOUT)
         .ok()
         .is_some_and(|body| body.starts_with("HTTP/1.1 200") || body.starts_with("HTTP/1.0 200"))
 }
@@ -417,6 +465,7 @@ fn enqueue_paths(paths: &[String]) -> Result<(), String> {
         "POST",
         "/control/v1/transfers/enqueue",
         Some(body.as_bytes()),
+        ENQUEUE_TIMEOUT,
     )?;
     if response.contains("HTTP/1.1 202") || response.contains("HTTP/1.0 202") {
         return Ok(());
@@ -427,12 +476,17 @@ fn enqueue_paths(paths: &[String]) -> Result<(), String> {
     Err("The Relay did not accept that batch.".into())
 }
 
-fn http_exchange(method: &str, path: &str, body: Option<&[u8]>) -> Result<String, String> {
+fn http_exchange(
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    read_timeout: Duration,
+) -> Result<String, String> {
     let addr = resolve_relay_addr()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .map_err(|error| error.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(8)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|error| error.to_string())?;
     stream
         .set_write_timeout(Some(Duration::from_secs(8)))
@@ -510,7 +564,28 @@ pub(crate) fn parse_relay_port(json: &str) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{health_from_state, parse_relay_port, response_body, Health, DEFAULT_RELAY_PORT};
+    use super::{
+        health_from_state, parse_relay_port, response_body, state_key, state_path, Health,
+        DEFAULT_RELAY_PORT,
+    };
+
+    #[test]
+    fn names_the_state_it_has_seen() {
+        let key = state_key(r#"{"syncState":"ready","stateKey":"ready:1"}"#);
+        assert_eq!(key.as_deref(), Some("ready:1"));
+        assert_eq!(
+            state_path(key.as_deref()),
+            "/control/v1/state?seen=ready:1"
+        );
+        assert_eq!(state_path(None), "/control/v1/state");
+    }
+
+    #[test]
+    fn an_older_relay_or_an_odd_key_is_polled() {
+        assert_eq!(state_key(r#"{"syncState":"ready"}"#), None);
+        assert_eq!(state_key(r#"{"stateKey":""}"#), None);
+        assert_eq!(state_key("{\"stateKey\":\"a HTTP/1.1\\r\\nX: y\"}"), None);
+    }
 
     #[test]
     fn reads_a_paused_relay_as_paused() {

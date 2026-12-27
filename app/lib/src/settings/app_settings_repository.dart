@@ -59,6 +59,7 @@ class AppSettingsRepository {
       'vidyut.settings.allowMeteredFileTransfers';
   static const _maxTransferFileBytesKey =
       'vidyut.settings.maxTransferFileBytes';
+  static const _mirrorFrameRateKey = 'vidyut.settings.mirrorFrameRate';
 
   final AppSettingsStorage _storage;
 
@@ -75,6 +76,7 @@ class AppSettingsRepository {
       _storage.read(_themeModeKey),
       _storage.read(_forwardVerificationCodesKey),
       _storage.read(_openLinksOnLaptopKey),
+      _storage.read(_mirrorFrameRateKey),
     ]);
     return AppSettings(
       showReceiveNotifications: _readBool(values[0], fallback: true),
@@ -90,6 +92,7 @@ class AppSettingsRepository {
       // Default off: reading notifications is never on by surprise.
       forwardVerificationCodes: _readBool(values[9], fallback: false),
       openLinksOnLaptop: _readBool(values[10], fallback: true),
+      mirrorFrameRate: _readMirrorFrameRate(values[11]),
     );
   }
 
@@ -133,7 +136,13 @@ class AppSettingsRepository {
         _maxTransferFileBytesKey,
         settings.maxTransferFileBytes.toString(),
       ),
+      _storage.write(_mirrorFrameRateKey, settings.mirrorFrameRate.toString()),
     ]);
+  }
+
+  static int _readMirrorFrameRate(String? value) {
+    final rate = int.tryParse(value ?? '');
+    return AppSettings.mirrorFrameRates.contains(rate) ? rate! : 30;
   }
 
   static AppThemeMode _readThemeMode(String? value) {

@@ -28,6 +28,16 @@ describe("transfer HTTP authentication", () => {
     ).resolves.toBe(true);
   });
 
+  test("refuses to sign with an empty pairing secret", async () => {
+    await expect(
+      createTransferHttpAuth({
+        pairingSecret: "",
+        method: "GET",
+        pathAndQuery: path,
+      }),
+    ).rejects.toThrow();
+  });
+
   test("rejects a changed range, method, secret or stale timestamp", async () => {
     const auth = await createTransferHttpAuth({
       pairingSecret: secret,

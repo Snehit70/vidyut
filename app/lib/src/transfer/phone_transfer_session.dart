@@ -25,39 +25,51 @@ class _AcceptedTransfer {
 }
 
 class _PreparedChunk {
-  const _PreparedChunk({required this.encrypted, required this.plaintext});
+  const _PreparedChunk({required this.encrypted, this.sha256});
 
   final EncryptedTransferChunk encrypted;
-  final List<int> plaintext;
+
+  /// The digest of the whole source, on the last chunk of a deferred send.
+  final String? sha256;
 }
 
-class _RunningSha256 {
-  _RunningSha256() {
-    reset();
+/// The digest of a source that is hashed while its chunks are uploaded.
+class _SourceDigest {
+  _SourceDigest({required this.fileSize, required this.read})
+    : _digest = RunningSha256(expectedBytes: fileSize);
+
+  static const _catchUpBytes = 1024 * 1024;
+
+  final int fileSize;
+  final Future<List<int>> Function(int at, int count) read;
+  final RunningSha256 _digest;
+  int _hashedThrough = 0;
+  String? _result;
+
+  /// Hashes bytes that will not be uploaded by this attempt, because the
+  /// laptop confirmed them in an earlier one.
+  Future<void> catchUpTo(int offset) async {
+    while (_hashedThrough < offset) {
+      final at = _hashedThrough;
+      await add(at, await read(at, min(_catchUpBytes, offset - at)));
+    }
   }
 
-  late AccumulatorSink<hashes.Digest> _sink;
-  late ByteConversionSink _digest;
-  int hashedThrough = 0;
-  bool closed = false;
-
-  void reset() {
-    _sink = AccumulatorSink<hashes.Digest>();
-    _digest = hashes.sha256.startChunkedConversion(_sink);
-    hashedThrough = 0;
-    closed = false;
+  /// A chunk that is sent again was hashed the first time, so only what goes
+  /// past that is added.
+  Future<void> add(int at, List<int> bytes) async {
+    final end = at + bytes.length;
+    if (end <= _hashedThrough) return;
+    final fresh = at == _hashedThrough
+        ? bytes
+        : bytes.sublist(_hashedThrough - at);
+    _hashedThrough = end;
+    await _digest.add(fresh);
   }
 
-  void add(List<int> bytes) {
-    _digest.add(bytes);
-    hashedThrough += bytes.length;
-  }
+  Future<String> finish() async => _result ??= await _digest.close();
 
-  String close() {
-    _digest.close();
-    closed = true;
-    return _sink.events.single.toString();
-  }
+  void dispose() => _digest.dispose();
 }
 
 class _AcceptedSession {
@@ -167,6 +179,12 @@ class _TransferControlInbox {
     );
   }
 
+  static const _awaitedKinds = {
+    'transfer_accept',
+    'transfer_file_complete',
+    'transfer_file_failed',
+  };
+
   final _pending = <Map<String, Object?>>[];
   final _waiters = <_ControlWaiter>[];
   late final StreamSubscription<Map<String, Object?>> _subscription;
@@ -190,6 +208,9 @@ class _TransferControlInbox {
   }
 
   void _receive(Map<String, Object?> message) {
+    // Nothing waits for the laptop's progress reports, and a long batch sends
+    // hundreds of them.
+    if (!_awaitedKinds.contains(message['kind'])) return;
     final index = _waiters.indexWhere((waiter) => waiter.predicate(message));
     if (index < 0) {
       _pending.add(message);

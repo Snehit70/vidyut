@@ -53,6 +53,18 @@ void main() {
     expect(await File(loaded!.path).readAsBytes(), [9, 9]);
   });
 
+  test('keeps a replaced image without making it the latest', () async {
+    final repo = repository(MemoryReceivedPayloadStorage());
+    final newer = await repo.save([2], 'image/png', id: 'newer');
+
+    final older = await repo.stage([1], 'image/png', id: 'older');
+    await repo.commit(older, latest: false);
+
+    expect((await repo.loadLatest())?.path, newer.path);
+    expect((await repo.loadById('older'))?.path, older.path);
+    expect(await File(older.path).readAsBytes(), [1]);
+  });
+
   test('returns null when nothing has been received', () async {
     final repo = repository(MemoryReceivedPayloadStorage());
     expect(await repo.loadLatest(), isNull);

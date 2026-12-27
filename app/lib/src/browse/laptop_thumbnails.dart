@@ -27,6 +27,9 @@ class LaptopThumbnailLoader {
   final _waiting = <_Want>[];
   var _running = 0;
 
+  /// Requests on their way, so a file two widgets want is fetched once.
+  final _fetching = <String, Future<Uint8List?>>{};
+
   /// The picture if it is already here. A null entry means the laptop has none.
   bool has(String root, String path, {bool large = false}) =>
       _have.containsKey(_key(root, path, large));
@@ -64,30 +67,44 @@ class LaptopThumbnailLoader {
         want.done.complete(null);
         continue;
       }
+      final key = _key(want.root, want.path, want.large);
+      if (_have.containsKey(key)) {
+        want.done.complete(peek(want.root, want.path, large: want.large));
+        continue;
+      }
+      if (_fetching[key] case final fetching?) {
+        want.done.complete(fetching);
+        continue;
+      }
+      _fetching[key] = want.done.future;
       _running += 1;
       unawaited(_run(want));
     }
   }
 
   Future<void> _run(_Want want) async {
+    final key = _key(want.root, want.path, want.large);
     try {
       final thumbnail = await _files.thumbnail(
         want.root,
         want.path,
         large: want.large,
       );
-      _remember(_key(want.root, want.path, want.large), thumbnail?.bytes);
+      _remember(key, thumbnail?.bytes);
       want.done.complete(thumbnail?.bytes);
-    } on BrowseFailure {
+    } on Object {
       // Offline or timed out: show the icon now and ask again next time.
+      // Anything else must answer too, or whoever waits would wait for good.
       want.done.complete(null);
     } finally {
+      unawaited(_fetching.remove(key));
       _running -= 1;
       _pump();
     }
   }
 
   void _remember(String key, Uint8List? bytes) {
+    _haveBytes -= _have.remove(key)?.length ?? 0;
     _have[key] = bytes;
     _haveBytes += bytes?.length ?? 0;
     while (_haveBytes > memoryBudgetBytes && _have.length > 1) {

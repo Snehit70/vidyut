@@ -153,6 +153,52 @@ void main() {
       expect(await repo.loadAll(), hasLength(30));
     });
 
+    test('stores no more of a long text than the timeline shows', () async {
+      final storage = MemoryLastActivityStorage();
+      final repo = LastActivityRepository(storage);
+      // The cut falls inside the last emoji it reaches.
+      final text = 'x${'😀' * 100000}';
+
+      await repo.record(
+        LastActivity(
+          direction: ActivityDirection.sent,
+          summary: 'text (${text.length} chars)',
+          counterpart: 'laptop',
+          timestamp: DateTime.fromMillisecondsSinceEpoch(1),
+          excerpt: text,
+        ),
+      );
+
+      final excerpt = (await repo.load())!.excerpt!;
+      expect(excerpt, 'x${'😀' * 249}');
+      final stored = await storage.readAll();
+      expect(
+        stored.values.fold<int>(0, (sum, value) => sum + value.length),
+        lessThan(2000),
+      );
+    });
+
+    test('a write reads the store once', () async {
+      final storage = _CountingStorage();
+      final repo = LastActivityRepository(storage);
+      Future<void> record(int ms) => repo.record(
+        LastActivity(
+          direction: ActivityDirection.sent,
+          summary: 'image',
+          counterpart: 'laptop',
+          timestamp: DateTime.fromMillisecondsSinceEpoch(ms),
+        ),
+      );
+      await record(1);
+      storage.reads = 0;
+
+      final emitted = repo.changes.first;
+      await record(2);
+
+      expect(storage.reads, 1);
+      expect(await emitted, hasLength(2));
+    });
+
     test('emits the updated timeline after a record', () async {
       final repo = LastActivityRepository(MemoryLastActivityStorage());
       final changes = expectLater(
@@ -214,6 +260,17 @@ void main() {
     expect(await repo.loadById('id-two'), 'two');
   });
 
+  test('keeps a replaced text in history without making it latest', () async {
+    final repo = ReceivedTextRepository(MemoryReceivedPayloadStorage());
+
+    await repo.saveLatest('new "quoted"\ntext', id: 'new');
+    await repo.saveToHistory('old', id: 'old');
+
+    expect(await repo.loadLatest(), 'new "quoted"\ntext');
+    expect(await repo.loadById('new'), 'new "quoted"\ntext');
+    expect(await repo.loadById('old'), 'old');
+  });
+
   test('bounds received text history by total payload bytes', () async {
     final repo = ReceivedTextRepository(MemoryReceivedPayloadStorage());
     final largeText = 'x' * (16 * 1024 * 1024);
@@ -233,4 +290,20 @@ void main() {
 
     expect(await repo.loadById('oversized'), isNull);
   });
+}
+
+class _CountingStorage extends MemoryLastActivityStorage {
+  int reads = 0;
+
+  @override
+  Future<Map<String, String>> readAll() {
+    reads++;
+    return super.readAll();
+  }
+
+  @override
+  Future<String?> readLegacy(String key) {
+    reads++;
+    return super.readLegacy(key);
+  }
 }

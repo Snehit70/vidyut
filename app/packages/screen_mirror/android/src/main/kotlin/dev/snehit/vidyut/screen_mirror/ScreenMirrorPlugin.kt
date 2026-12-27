@@ -68,7 +68,8 @@ class ScreenMirrorPlugin :
                 } else {
                     // A grant starts one projection, so it is used up here.
                     grantData = null
-                    ScreenMirrorService.start(context, grantCode, data, url, key)
+                    val frameRate = call.argument<Int>("frameRate") ?: EncoderSize.DEFAULT_FRAME_RATE
+                    ScreenMirrorService.start(context, grantCode, data, url, key, frameRate)
                     result.success(null)
                 }
             }

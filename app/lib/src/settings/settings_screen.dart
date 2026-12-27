@@ -262,6 +262,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<void> _chooseMirrorFrameRate() async {
+    final selected = await showModalBottomSheet<int>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: RadioGroup<int>(
+          groupValue: _settings.mirrorFrameRate,
+          onChanged: (value) => Navigator.pop(context, value),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final rate in AppSettings.mirrorFrameRates)
+                RadioListTile<int>(
+                  value: rate,
+                  title: Text('$rate fps'),
+                  subtitle: Text(switch (rate) {
+                    30 => 'Default. Uses the least battery.',
+                    60 => 'Smoother scrolling and video.',
+                    _ => 'Needs a 120 Hz screen on the phone and the laptop.',
+                  }),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (selected != null) {
+      await _updateSettings(_settings.copyWith(mirrorFrameRate: selected));
+    }
+  }
+
   Future<void> _confirmForget() async {
     final onForget = widget.onForgetPairing;
     if (onForget == null) return;
@@ -488,6 +519,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _MirrorScreenTile(
                   mirroring: widget.mirroring,
                   onTap: widget.onMirrorScreen!,
+                ),
+              if (widget.paired && widget.onMirrorScreen != null)
+                ListTile(
+                  contentPadding: _rowPadding,
+                  title: const Text('Mirror frame rate'),
+                  subtitle: Text(
+                    '${_settings.mirrorFrameRate} fps. '
+                    'A change applies the next time you mirror.',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _chooseMirrorFrameRate,
                 ),
               if (canForget)
                 ListTile(

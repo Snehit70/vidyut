@@ -81,11 +81,14 @@ class _PairingScreenState extends State<PairingScreen>
   /// Live "connected" flag mirrored into the wizard's finale (D2).
   final _connectedNotifier = ValueNotifier<bool>(false);
   StreamSubscription<List<LastActivity>>? _activitySubscription;
-  Timer? _relativeTimeTimer;
+
+  /// Every new timeline, including the ones the service isolate wrote, for the
+  /// activity screen while it is open.
+  final _timeline = StreamController<List<LastActivity>>.broadcast();
   SetupStatus? _setupStatus;
   RelayHealth? _relayHealth;
   PhoneClipboardPause _clipboardPause = const PhoneClipboardPause.off();
-  LaptopTelemetry? _laptopTelemetry;
+  final _laptopTelemetry = ValueNotifier<LaptopTelemetry?>(null);
   bool _appVisible = true;
   bool _homeCovered = false;
   bool? _telemetryRequested;
@@ -111,17 +114,17 @@ class _PairingScreenState extends State<PairingScreen>
     ) {
       _activityRevision++;
       _activityLoadGeneration++;
-      if (mounted) setState(() => _activities = activities);
+      _showActivities(activities);
     });
-    _relativeTimeTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (mounted) setState(() {});
-    });
+    var mirrorReported = false;
     _mirrorStateSubscription = _screenMirror.states.listen((state) {
+      mirrorReported = true;
       _mirroring.value = state is ScreenMirrorStreaming;
     });
     unawaited(
       _screenMirror.isRunning().then((running) {
-        _mirroring.value = running;
+        // A state that came in meanwhile is the newer answer.
+        if (mounted && !mirrorReported) _mirroring.value = running;
       }),
     );
     final tapHandler = widget.receiveNotificationTapHandler;
@@ -206,10 +209,11 @@ class _PairingScreenState extends State<PairingScreen>
     _pageRouteObserver.unsubscribe(this);
     WidgetsBinding.instance.removeObserver(this);
     _activitySubscription?.cancel();
-    _relativeTimeTimer?.cancel();
+    unawaited(_timeline.close());
     _mirrorStateSubscription?.cancel();
     _mirroring.dispose();
     _connectedNotifier.dispose();
+    _laptopTelemetry.dispose();
     widget.foregroundServiceClient.removeTaskDataCallback(_onServiceData);
     _shareIntakeController?.dispose();
     _hostController.dispose();
@@ -232,9 +236,9 @@ class _PairingScreenState extends State<PairingScreen>
             isError: status == ConnectionStatus.offline,
           );
           _connectedNotifier.value = status == ConnectionStatus.connected;
+          if (status == ConnectionStatus.offline) _laptopTelemetry.value = null;
           setState(() {
             _connectionStatus = status;
-            if (status == ConnectionStatus.offline) _laptopTelemetry = null;
             if (status == ConnectionStatus.connected) {
               _connectionDetail = null;
             }
@@ -268,7 +272,7 @@ class _PairingScreenState extends State<PairingScreen>
         }
       case 'telemetry':
         final telemetry = LaptopTelemetry.fromJson(data);
-        if (telemetry != null) setState(() => _laptopTelemetry = telemetry);
+        if (telemetry != null) _laptopTelemetry.value = telemetry;
       case 'receive':
         final message = data['message'];
         if (message is String) {
@@ -338,7 +342,13 @@ class _PairingScreenState extends State<PairingScreen>
         revision != _activityRevision) {
       return;
     }
+    _showActivities(activities);
+  }
+
+  void _showActivities(List<LastActivity> activities) {
+    if (!mounted) return;
     setState(() => _activities = activities);
+    _timeline.add(activities);
   }
 
   LastActivity? get _lastActivity => _activities.firstOrNull;
@@ -360,7 +370,7 @@ class _PairingScreenState extends State<PairingScreen>
           activities: _activities,
           deviceName:
               _relayHealth?.relayName ?? _pairing?.name ?? 'Laptop (Linux)',
-          activityChanges: widget.lastActivityRepository.changes,
+          activityChanges: _timeline.stream,
           loadActivities: widget.lastActivityRepository.loadAll,
           onCopy: (activity) async {
             if (activity.direction != ActivityDirection.received) return;
@@ -465,15 +475,9 @@ class _PairingScreenState extends State<PairingScreen>
     );
   }
 
-  Future<void> _record(LastActivity activity) async {
-    await widget.lastActivityRepository.record(activity);
-    _activityRevision++;
-    _activityLoadGeneration++;
-    final activities = await widget.lastActivityRepository.loadAll();
-    if (mounted) {
-      setState(() => _activities = activities);
-    }
-  }
+  /// The repository announces the new timeline on its `changes` stream.
+  Future<void> _record(LastActivity activity) =>
+      widget.lastActivityRepository.record(activity);
 
   Future<void> _recordTransferResult(PhoneTransferBatch batch) async {
     final failed = batch.files.any(
@@ -535,11 +539,14 @@ class _PairingScreenState extends State<PairingScreen>
       _loading = false;
       if (pairing != null) _connectionStatus = ConnectionStatus.searching;
     });
+    // Bringing the service up can wait on a permission dialog, which is no
+    // reason to hold back what the phone already knows.
+    unawaited(_loadLastActivity());
     await _syncForegroundService();
+    if (!mounted) return;
+    // Transfers left over from last time queue ahead of a new share.
     if (pairing != null) unawaited(_transferSender.resumePending());
-    await _startShareIntake();
-    await _loadLastActivity();
-    await _refreshSetupStatus();
+    await (_startShareIntake(), _refreshSetupStatus()).wait;
     if (_setupLoader != null &&
         !(await widget.appSettingsRepository.onboardingComplete())) {
       // First run: the wizard is the whole surface until finished or skipped
@@ -643,7 +650,7 @@ class _PairingScreenState extends State<PairingScreen>
       });
       await _syncForegroundService();
     } on PairingCodeException catch (error) {
-      setState(() => _error = error.message);
+      if (mounted) setState(() => _error = error.message);
     }
   }
 
@@ -664,9 +671,11 @@ class _PairingScreenState extends State<PairingScreen>
       });
       await _syncForegroundService();
     } on PairingCodeException catch (error) {
-      setState(() => _error = error.message);
+      if (mounted) setState(() => _error = error.message);
     } on FormatException {
-      setState(() => _error = 'QR code is not a valid Vidyut pairing code.');
+      if (mounted) {
+        setState(() => _error = 'QR code is not a valid Vidyut pairing code.');
+      }
     }
   }
 
@@ -707,9 +716,12 @@ class _PairingScreenState extends State<PairingScreen>
           if (mounted) _showSnack('File transfer failed: $result');
           return;
         }
-        final batch = result as PhoneTransferBatch;
-        _debugLog.add('transfer', 'Sent ${batch.files.length} file(s).');
-        if (mounted) _showSnack('Sending ${batch.files.length} file(s)…');
+        final count = (result as List<PhoneTransferBatch>).fold(
+          0,
+          (total, batch) => total + batch.files.length,
+        );
+        _debugLog.add('transfer', 'Sending $count file(s).');
+        if (mounted) _showSnack('Sending $count file(s)…');
       },
       onResult: (payload, result) {
         _debugLog.add('send', result.message, isError: !result.published);
@@ -817,6 +829,8 @@ class _PairingScreenState extends State<PairingScreen>
           pairing: pairing,
           connectionFactory: widget.relayConnectionFactory,
           mirror: _screenMirror,
+          frameRate:
+              (await widget.appSettingsRepository.load()).mirrorFrameRate,
         ).toggle();
       } catch (error) {
         final message = screenMirrorFailureMessage(error);
@@ -910,6 +924,7 @@ class _PairingScreenState extends State<PairingScreen>
               'assets/icon/icon-legacy.png',
               width: 32,
               height: 32,
+              cacheWidth: (32 * MediaQuery.devicePixelRatioOf(context)).round(),
               fit: BoxFit.contain,
             ),
             const SizedBox(width: 10),

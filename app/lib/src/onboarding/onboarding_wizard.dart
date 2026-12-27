@@ -128,19 +128,24 @@ class _OnboardingWizardState extends State<OnboardingWizard>
   }
 
   Future<void> _recheckCurrentStep() async {
-    switch (_step) {
+    final step = _step;
+    switch (step) {
       case WizardStep.photos:
         final access = await widget.actions.photosAccess();
         if (!mounted) return;
         if (access == ScreenshotAccessLevel.full) {
-          _advance();
+          _advanceFrom(step);
         } else {
           setState(() => _photosAccess = access);
         }
       case WizardStep.notifications:
-        if (await widget.actions.notificationsGranted() && mounted) _advance();
+        if (await widget.actions.notificationsGranted() && mounted) {
+          _advanceFrom(step);
+        }
       case WizardStep.battery:
-        if (await widget.actions.batteryExempt() && mounted) _advance();
+        if (await widget.actions.batteryExempt() && mounted) {
+          _advanceFrom(step);
+        }
       case WizardStep.xiaomi || WizardStep.pairing:
         break;
     }
@@ -157,11 +162,18 @@ class _OnboardingWizardState extends State<OnboardingWizard>
     }
   }
 
+  /// Closing a system dialog resumes the app, so the re-check and the button
+  /// that opened the dialog both find the grant. Only the first one moves on;
+  /// the second would skip a step nobody has seen.
+  void _advanceFrom(WizardStep step) {
+    if (_step == step) _advance();
+  }
+
   Future<void> _allowNotifications() async {
     await widget.actions.requestNotifications();
     if (!mounted) return;
     if (await widget.actions.notificationsGranted()) {
-      if (mounted) _advance();
+      if (mounted) _advanceFrom(WizardStep.notifications);
     } else {
       // Permanently denied: the dialog can't re-show, so route to settings.
       setState(() => _notificationsRequested = true);
@@ -173,7 +185,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
     final access = await widget.actions.photosAccess();
     if (!mounted) return;
     if (access == ScreenshotAccessLevel.full) {
-      _advance();
+      _advanceFrom(WizardStep.photos);
     } else {
       setState(() {
         _photosAccess = access;
@@ -186,7 +198,7 @@ class _OnboardingWizardState extends State<OnboardingWizard>
     await widget.actions.requestBatteryExemption();
     if (!mounted) return;
     if (await widget.actions.batteryExempt()) {
-      if (mounted) _advance();
+      if (mounted) _advanceFrom(WizardStep.battery);
     } else {
       // The system dialog didn't grant it (some OEMs hard-deny): route to
       // settings, mirroring the notifications step.

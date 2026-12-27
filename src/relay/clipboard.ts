@@ -1,5 +1,7 @@
 import { spawn } from "bun";
 import type { PayloadType } from "../shared/wire";
+import type { OfferImage } from "./clip-helper";
+import { djpegArgs, pngFromPpm, readSimpleJpeg } from "./jpeg-to-png";
 
 export interface ClipboardPayload {
   type: PayloadType;
@@ -37,8 +39,24 @@ export interface RunOptions {
   timeoutMs?: number;
 }
 
-/** Default bound for wl-paste / wl-copy / magick. A stuck owner must not hang the relay. */
+/** What a write put on the clipboard. */
+export interface WrittenClipboard extends ClipboardPayload {
+  /** The PNG that joins the image once converted; undefined if that failed. */
+  png?: Promise<Uint8Array | undefined>;
+}
+
+/**
+ * Offered next to an incoming image, so the change the write provokes is
+ * recognised without reading it back. `INCOMING_MARKER` in src-clip/src/main.rs
+ * is the same string.
+ */
+const incomingMarkerMime = "application/x-vidyut-incoming";
+
+/** Default bound for wl-paste / wl-copy. A stuck owner must not hang the relay. */
 export const defaultClipboardProcessTimeoutMs = 5_000;
+
+/** A 12 MP photo takes seconds to convert on a busy laptop, and holds nothing up. */
+const imageConversionTimeoutMs = 30_000;
 
 export interface ProcessRunner {
   run(command: string, args: string[], input?: Uint8Array, options?: RunOptions): Promise<ProcessResult>;
@@ -56,8 +74,12 @@ export interface ClipboardAdapter {
    * Resolves with what actually reached the clipboard when that differs from
    * the input (an image re-encoded to PNG), so echo suppression can recognise
    * the change the write itself provokes.
+   *
+   * `isCurrent` is asked last, right before the clipboard is taken: a payload
+   * that was replaced while it was converted or queued must not land on top of
+   * the newer one.
    */
-  write(payload: ClipboardPayload): Promise<ClipboardPayload | void>;
+  write(payload: ClipboardPayload, isCurrent?: () => boolean): Promise<WrittenClipboard | void>;
   watch(
     onChange: () => void | Promise<void>,
     onReady?: () => void,
@@ -73,7 +95,14 @@ const supportedMimeTypes: Array<{ mime: string; type: PayloadType }> = [
   { mime: "text/plain;charset=utf-8", type: "text" },
 ];
 
-export function createWaylandClipboardAdapter(runner: ProcessRunner = new BunProcessRunner()): ClipboardAdapter {
+/**
+ * With `offerImage`, a JPEG is on the clipboard as soon as it arrives and its
+ * PNG follows. Without it, or when it fails, the PNG is made first.
+ */
+export function createWaylandClipboardAdapter(
+  runner: ProcessRunner = new BunProcessRunner(),
+  offerImage?: OfferImage,
+): ClipboardAdapter {
   // One Wayland clipboard tool at a time. Concurrent wl-paste + wl-copy can
   // deadlock on the data-control device, which freezes both sync directions.
   let tail: Promise<unknown> = Promise.resolve();
@@ -87,8 +116,30 @@ export function createWaylandClipboardAdapter(runner: ProcessRunner = new BunPro
     async read() {
       return exclusive(() => readClipboard(runner));
     },
-    async write(payload) {
-      return exclusive(() => writeClipboard(runner, payload));
+    async write(payload, isCurrent = () => true) {
+      // The conversion talks to no compositor, so it stays out of the queue:
+      // a copy made on the laptop meanwhile is still read at once.
+      const converting = normalizeImageToPng(runner, payload);
+      const writeWhenCurrent = (image: { mime: string; data: Uint8Array }) =>
+        exclusive(async () =>
+          isCurrent() ? writeClipboard(runner, { type: payload.type, ...image }) : undefined,
+        );
+
+      if (offerImage && isJpeg(payload)) {
+        const jpeg = { mime: "image/jpeg", data: payload.data };
+        const png = converting.then((image) => (image.mime === "image/png" ? image.data : undefined));
+        const taken = await exclusive(async () => (isCurrent() ? offerImage(jpeg, png) : undefined));
+        if (taken === undefined) return undefined;
+        if (taken) {
+          void png.then((data) => {
+            // An offer whose PNG never comes would paste nothing in most apps.
+            if (!data) return writeWhenCurrent(jpeg);
+          }).catch(() => {});
+          return { type: payload.type, ...jpeg, png };
+        }
+      }
+
+      return writeWhenCurrent(await converting);
     },
     watch(onChange, onReady, onFailure) {
       // wl-paste --watch fires once immediately for the selection that already
@@ -128,6 +179,7 @@ async function readClipboard(runner: ProcessRunner): Promise<ClipboardPayload | 
     ensureProcessOk(typeList, "wl-paste --list-types");
   }
   const availableTypes = new Set(new TextDecoder().decode(typeList.stdout).split(/\r?\n/).filter(Boolean));
+  if (availableTypes.has(incomingMarkerMime)) return undefined;
   const selected = supportedMimeTypes.find((candidate) => availableTypes.has(candidate.mime));
   if (!selected) return undefined;
 
@@ -165,7 +217,7 @@ async function writeClipboard(
   runner: ProcessRunner,
   payload: ClipboardPayload,
 ): Promise<ClipboardPayload> {
-  const { mime, data } = await normalizeImageToPng(runner, payload);
+  const { type, mime, data } = payload;
   // Without detachOutput this blocks until the NEXT clipboard change —
   // and everything downstream of the write (the ack to the sender, the
   // e2eMs measurement) stalls with it.
@@ -173,15 +225,21 @@ async function writeClipboard(
     detachOutput: true,
   });
   ensureProcessOk(result, `wl-copy --type ${mime}`);
-  return { type: payload.type, mime, data };
+  return { type, mime, data };
 }
 
 /**
  * Most Linux apps only paste `image/png`; phone screenshots arrive as
  * `image/jpeg` (MIUI) or a non-concrete `image/*` (share sheet), which apps
- * silently refuse. Re-encode through ImageMagick — it sniffs the real format
- * from the bytes — and offer PNG instead. Any failure (magick not installed,
+ * silently refuse. Offer PNG instead: an ordinary JPEG through `djpeg`, which
+ * takes about half as long, and anything else through ImageMagick, which
+ * sniffs the real format from the bytes. Any failure (magick not installed,
  * corrupt data) falls back to writing the original bytes untouched.
+ *
+ * `-quality 11` is zlib level 1 with the Sub filter. The PNG only ever lives in
+ * this laptop's clipboard, so a few MB more is nothing, and the default level
+ * took a 12 MP photo past the process timeout, which put the unpasteable JPEG
+ * on the clipboard.
  */
 async function normalizeImageToPng(
   runner: ProcessRunner,
@@ -190,8 +248,12 @@ async function normalizeImageToPng(
   if (payload.type !== "image" || payload.mime === "image/png") {
     return { mime: payload.mime, data: payload.data };
   }
+  const quick = await quickPngFromJpeg(runner, payload.data);
+  if (quick) return { mime: "image/png", data: quick };
   try {
-    const converted = await runner.run("magick", ["-", "png:-"], payload.data);
+    const converted = await runner.run("magick", ["-", "-quality", "11", "png:-"], payload.data, {
+      timeoutMs: imageConversionTimeoutMs,
+    });
     if (converted.exitCode === 0 && converted.stdout.length > 0) {
       return { mime: "image/png", data: converted.stdout };
     }
@@ -199,6 +261,26 @@ async function normalizeImageToPng(
     // magick missing or unspawnable — degrade to the raw write below.
   }
   return { mime: payload.mime, data: payload.data };
+}
+
+/** By content: a shared image can arrive as `image/*`. */
+function isJpeg({ type, data }: ClipboardPayload): boolean {
+  return type === "image" && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+}
+
+/** Undefined when the image is not a plain JPEG or `djpeg` is missing or unhappy with it. */
+async function quickPngFromJpeg(
+  runner: ProcessRunner,
+  data: Uint8Array,
+): Promise<Uint8Array | undefined> {
+  const info = readSimpleJpeg(data);
+  if (!info) return undefined;
+  try {
+    const decoded = await runner.run("djpeg", djpegArgs, data, { timeoutMs: imageConversionTimeoutMs });
+    return decoded.exitCode === 0 ? await pngFromPpm(decoded.stdout, info) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export class BunProcessRunner implements ProcessRunner {

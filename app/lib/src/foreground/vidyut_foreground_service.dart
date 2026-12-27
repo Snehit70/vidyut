@@ -169,11 +169,16 @@ class VidyutForegroundTaskHandler extends TaskHandler {
         },
         destinationAvailable: const VidyutFiles().isDestinationAvailable,
       ),
-      connectionFactory: (pairing) => RelayConnection(
-        pairing: pairing,
-        deviceId: 'phone',
-        transport: WebSocketRelayTransport.connect(pairing),
-      ),
+      connectionFactory: (pairing) {
+        // Derived while the socket connects, so the first copy or screenshot
+        // after a service start does not wait for 200k PBKDF2 rounds.
+        unawaited(crypto.warm(pairing.secret));
+        return RelayConnection(
+          pairing: pairing,
+          deviceId: 'phone',
+          transport: WebSocketRelayTransport.connect(pairing),
+        );
+      },
       receiverFactory: (settings) => PayloadReceiver(
         crypto: crypto,
         // Every received-text write is recorded so the auto-send echo guard can

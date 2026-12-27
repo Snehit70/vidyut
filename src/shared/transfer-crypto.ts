@@ -1,7 +1,10 @@
 const textEncoder = new TextEncoder();
 const kdfSaltPrefix = "vidyut-v1-file-transfer";
 const kdfIterations = 200_000;
+// One key per transfer. The bound keeps a long-running Relay from holding the
+// key of every transfer it has served, and the secret each was derived from.
 const keyCache = new Map<string, Promise<CryptoKey>>();
+const keyCacheLimit = 8;
 
 export interface TransferChunkMetadata {
   transferId: string;
@@ -13,6 +16,15 @@ export interface TransferChunkMetadata {
 export interface EncryptedTransferChunk extends TransferChunkMetadata {
   nonce: string;
   ciphertext: Uint8Array;
+}
+
+/** Starts deriving a transfer's key, so its first chunk does not wait for it. */
+export function prepareTransferKey(
+  pairingSecret: string,
+  transferId: string,
+): void {
+  // A failure is dropped from the cache, and the first chunk derives again.
+  deriveTransferKey(pairingSecret, transferId).catch(() => undefined);
 }
 
 export async function encryptTransferChunk(
@@ -28,11 +40,11 @@ export async function encryptTransferChunk(
   const ciphertext = await crypto.subtle.encrypt(
     {
       name: "AES-GCM",
-      iv: toArrayBuffer(nonceBytes),
+      iv: bufferSource(nonceBytes),
       additionalData: associatedData(metadata, nonce),
     },
     await deriveTransferKey(pairingSecret, metadata.transferId),
-    toArrayBuffer(plaintext),
+    bufferSource(plaintext),
   );
   return {
     ...metadata,
@@ -49,11 +61,11 @@ export async function decryptTransferChunk(
     await crypto.subtle.decrypt(
       {
         name: "AES-GCM",
-        iv: toArrayBuffer(fromBase64(chunk.nonce)),
+        iv: bufferSource(fromBase64(chunk.nonce)),
         additionalData: associatedData(chunk, chunk.nonce),
       },
       await deriveTransferKey(pairingSecret, chunk.transferId),
-      toArrayBuffer(chunk.ciphertext),
+      bufferSource(chunk.ciphertext),
     ),
   );
   if (plaintext.byteLength !== chunk.plaintextBytes) {
@@ -63,7 +75,7 @@ export async function decryptTransferChunk(
 }
 
 export async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", toArrayBuffer(bytes));
+  const digest = await crypto.subtle.digest("SHA-256", bufferSource(bytes));
   return Buffer.from(digest).toString("hex");
 }
 
@@ -72,9 +84,14 @@ function deriveTransferKey(
   transferId: string,
 ): Promise<CryptoKey> {
   const cacheKey = `${pairingSecret}\u0000${transferId}`;
-  let key = keyCache.get(cacheKey);
-  if (key) return key;
-  key = (async () => {
+  const cached = keyCache.get(cacheKey);
+  if (cached) {
+    // Re-insert so the key evicted first is the one unused for longest.
+    keyCache.delete(cacheKey);
+    keyCache.set(cacheKey, cached);
+    return cached;
+  }
+  const key = (async () => {
     const baseKey = await crypto.subtle.importKey(
       "raw",
       textEncoder.encode(pairingSecret),
@@ -95,25 +112,30 @@ function deriveTransferKey(
       ["encrypt", "decrypt"],
     );
   })();
+  // A failed derivation must not poison the rest of the transfer.
+  key.catch(() => {
+    if (keyCache.get(cacheKey) === key) keyCache.delete(cacheKey);
+  });
   keyCache.set(cacheKey, key);
+  while (keyCache.size > keyCacheLimit) {
+    keyCache.delete(keyCache.keys().next().value as string);
+  }
   return key;
 }
 
 function associatedData(
   metadata: TransferChunkMetadata,
   nonce: string,
-): ArrayBuffer {
-  return toArrayBuffer(
-    textEncoder.encode(
-      JSON.stringify({
-        v: 1,
-        transferId: metadata.transferId,
-        fileId: metadata.fileId,
-        offset: metadata.offset,
-        plaintextBytes: metadata.plaintextBytes,
-        nonce,
-      }),
-    ),
+): BufferSource {
+  return textEncoder.encode(
+    JSON.stringify({
+      v: 1,
+      transferId: metadata.transferId,
+      fileId: metadata.fileId,
+      offset: metadata.offset,
+      plaintextBytes: metadata.plaintextBytes,
+      nonce,
+    }),
   );
 }
 
@@ -125,8 +147,10 @@ function fromBase64(value: string): Uint8Array {
   return new Uint8Array(Buffer.from(value, "base64"));
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
+/**
+ * Web Crypto reads exactly the bytes of a view, so a chunk needs no copy. Its
+ * types only refuse a view that might sit on a SharedArrayBuffer.
+ */
+function bufferSource(bytes: Uint8Array): BufferSource {
+  return bytes as Uint8Array<ArrayBuffer>;
 }

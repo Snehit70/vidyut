@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:vidyut_files/vidyut_files.dart';
@@ -11,9 +10,12 @@ import '../shared/file_kind.dart';
 import '../shared/middle_ellipsis_text.dart';
 import 'phone_transfer_sender.dart';
 import 'transfer_file_actions.dart';
+import 'transfer_files_thumbnail.dart';
 import 'transfer_history.dart';
 
 part 'transfer_files_widgets.dart';
+
+typedef _RowFilter = bool Function(PhoneTransferBatch batch);
 
 class TransferFilesScreen extends StatefulWidget {
   const TransferFilesScreen({
@@ -48,14 +50,24 @@ class TransferFilesScreen extends StatefulWidget {
 class _TransferFilesScreenState extends State<TransferFilesScreen> {
   final _search = TextEditingController();
   bool _searching = false;
-  List<PhoneTransferBatch> _batches = const [];
+  String _query = '';
+  final _byId = <String, PhoneTransferBatch>{};
+
+  // A load and the sender's own updates can cross. These say which batches
+  // changed after a load began, so it does not put the old state back.
+  final _changedAt = <String, int>{};
+  var _changes = 0;
+  var _loadGeneration = 0;
   PhoneTransferDirection? _direction;
   _FilesFilter _filter = _FilesFilter.all;
   _DateFilter _dateFilter = _DateFilter.all;
   final _selectedTransferIds = <String>{};
   bool _loading = true;
   bool _sending = false;
-  PhoneTransferProgress? _liveProgress;
+
+  /// Bytes arrive many times a second, so only the live card listens to this.
+  /// The screen rebuilds when the card comes, goes or changes transfer.
+  final _liveProgress = ValueNotifier<PhoneTransferProgress?>(null);
   StreamSubscription<PhoneTransferProgress>? _progressSubscription;
   StreamSubscription<PhoneTransferBatch>? _batchSubscription;
   StreamSubscription<PhoneTransferBatch>? _snapshotSubscription;
@@ -64,40 +76,14 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
   void initState() {
     super.initState();
     _search.addListener(_refreshView);
-    _progressSubscription = widget.sender.progress.listen((progress) {
-      if (!mounted) return;
-      setState(() {
-        final historyPublished = _batches.any(
-          (batch) =>
-              batch.transferId == progress.transferId &&
-              _canRemoveFromHistory(batch),
-        );
-        _liveProgress = historyPublished && _isTerminalProgress(progress)
-            ? null
-            : progress;
-      });
-    });
-    _batchSubscription = widget.sender.batchesCreated.listen((batch) {
-      if (!mounted) return;
-      setState(() {
-        _batches = [
-          batch,
-          ..._batches.where((item) => item.transferId != batch.transferId),
-        ];
-      });
-    });
+    _progressSubscription = widget.sender.progress.listen(_onProgress);
+    _batchSubscription = widget.sender.batchesCreated.listen(_onBatch);
     _snapshotSubscription = widget.sender.snapshots.listen((batch) {
-      if (!mounted) return;
-      setState(() {
-        if (_liveProgress?.transferId == batch.transferId &&
-            _canRemoveFromHistory(batch)) {
-          _liveProgress = null;
-        }
-        _batches = [
-          batch,
-          ..._batches.where((item) => item.transferId != batch.transferId),
-        ];
-      });
+      if (_liveProgress.value?.transferId == batch.transferId &&
+          _canRemoveFromHistory(batch)) {
+        _showLive(null);
+      }
+      _onBatch(batch);
     });
     unawaited(_load());
   }
@@ -110,16 +96,68 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     unawaited(_progressSubscription?.cancel());
     unawaited(_batchSubscription?.cancel());
     unawaited(_snapshotSubscription?.cancel());
+    _liveProgress.dispose();
     super.dispose();
   }
 
-  void _refreshView() => setState(() {});
+  Iterable<PhoneTransferBatch> get _batches => _byId.values;
+
+  /// The controller also speaks up when only the cursor moves.
+  void _refreshView() {
+    final query = _search.text;
+    if (query != _query) setState(() => _query = query);
+  }
+
+  void _onProgress(PhoneTransferProgress progress) {
+    final finished = _byId[progress.transferId];
+    final historyPublished =
+        _isTerminalProgress(progress) &&
+        finished != null &&
+        _canRemoveFromHistory(finished);
+    _showLive(historyPublished ? null : progress);
+  }
+
+  void _showLive(PhoneTransferProgress? next) {
+    if (!mounted) return;
+    final current = _liveProgress.value;
+    final sameCard =
+        (current == null) == (next == null) &&
+        current?.transferId == next?.transferId;
+    if (sameCard) {
+      _liveProgress.value = next;
+    } else {
+      setState(() => _liveProgress.value = next);
+    }
+  }
+
+  void _onBatch(PhoneTransferBatch batch) {
+    if (!mounted) return;
+    _changedAt[batch.transferId] = ++_changes;
+    final shown = _byId[batch.transferId];
+    if (shown != null && _sameRow(shown, batch)) {
+      _byId[batch.transferId] = batch;
+    } else {
+      setState(() => _byId[batch.transferId] = batch);
+    }
+  }
 
   Future<void> _load() async {
-    final batches = await widget.history.load();
-    if (!mounted) return;
+    final generation = ++_loadGeneration;
+    final since = _changes;
+    final loaded = {
+      for (final batch in await widget.history.load()) batch.transferId: batch,
+    };
+    if (!mounted || generation != _loadGeneration) return;
+    for (final MapEntry(key: id, value: batch) in _byId.entries) {
+      if ((_changedAt[id] ?? 0) > since &&
+          batch.updatedAtMs >= (loaded[id]?.updatedAtMs ?? 0)) {
+        loaded[id] = batch;
+      }
+    }
     setState(() {
-      _batches = batches;
+      _byId
+        ..clear()
+        ..addAll(loaded);
       _loading = false;
     });
   }
@@ -141,7 +179,7 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     if (!mounted || selected.isEmpty || _sending) return;
     setState(() => _sending = true);
     try {
-      await widget.sender.enqueue(
+      await widget.sender.enqueueAll(
         selected
             .map(
               (file) => PhoneTransferSource(
@@ -170,7 +208,7 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
       if (mounted) {
         setState(() {
           _sending = false;
-          _liveProgress = null;
+          _liveProgress.value = null;
         });
       }
       await _load();
@@ -181,7 +219,8 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     if (_sending) return;
     setState(() => _sending = true);
     try {
-      await widget.sender.retry(batch);
+      // The row can be older than the batch when only byte counts moved.
+      await widget.sender.retry(_byId[batch.transferId] ?? batch);
     } on Object catch (error) {
       sharedDebugLog.add('files', 'Retry failed: $error', isError: true);
       if (mounted) {
@@ -195,7 +234,7 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
       if (mounted) {
         setState(() {
           _sending = false;
-          _liveProgress = null;
+          _liveProgress.value = null;
         });
       }
     }
@@ -232,43 +271,44 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     await _load();
   }
 
-  Iterable<PhoneTransferBatch> get _visible => _batches.where(_isVisible);
-
-  bool get _liveProgressIsVisible {
-    final progress = _liveProgress;
-    if (progress == null) return false;
-    final matching = _batches.where(
-      (batch) => batch.transferId == progress.transferId,
-    );
-    if (matching.isEmpty) return true;
-    return matching.any(_isVisible);
+  bool _liveIsVisible(String? transferId, _RowFilter shows) {
+    final batch = _byId[transferId];
+    return batch == null || shows(batch);
   }
 
-  bool _isVisible(PhoneTransferBatch batch) {
-    final query = _search.text.trim().toLowerCase();
-    if (_direction != null && batch.direction != _direction) return false;
-    if (!_matchesDateFilter(batch)) return false;
-    switch (_filter) {
-      case _FilesFilter.all:
-        break;
-      case _FilesFilter.active:
-        if (!_isActiveBatch(batch)) return false;
-      case _FilesFilter.needsAttention:
-        if (!_needsAttention(batch)) return false;
-    }
-    return query.isEmpty ||
-        batch.files.any((file) => file.filename.toLowerCase().contains(query));
+  /// What the search, chips and filter sheet let through. The parts that are
+  /// the same for every batch are worked out once, here.
+  _RowFilter _rowFilter() {
+    final query = _query.trim().toLowerCase();
+    final now = DateTime.now();
+    return (batch) {
+      if (_direction != null && batch.direction != _direction) return false;
+      if (!_matchesDateFilter(batch, now)) return false;
+      switch (_filter) {
+        case _FilesFilter.all:
+          break;
+        case _FilesFilter.active:
+          if (!_isActiveBatch(batch)) return false;
+        case _FilesFilter.needsAttention:
+          if (!_needsAttention(batch)) return false;
+      }
+      return query.isEmpty ||
+          batch.files.any(
+            (file) => file.filename.toLowerCase().contains(query),
+          );
+    };
   }
 
   @override
   Widget build(BuildContext context) {
-    final visible = _visible.toList()
+    final shows = _rowFilter();
+    final live = _liveProgress.value;
+    final visible = _batches.where(shows).toList()
       ..sort((left, right) => right.createdAtMs.compareTo(left.createdAtMs));
     final active = visible
         .where(
           (batch) =>
-              _isActiveBatch(batch) &&
-              batch.transferId != _liveProgress?.transferId,
+              _isActiveBatch(batch) && batch.transferId != live?.transferId,
         )
         .toList();
     final history = visible.where((batch) => !_isActiveBatch(batch)).toList();
@@ -303,17 +343,24 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
                   child: _NoResults(onClear: _clearFilters),
                 )
               else ...[
-                if (_liveProgress != null && _liveProgressIsVisible)
+                if (live != null && _liveIsVisible(live.transferId, shows))
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(16, 24, 16, 0),
                     sliver: SliverToBoxAdapter(
-                      child: _LiveTransferCard(
-                        progress: _liveProgress!,
-                        onCancel: _canCancelLive(_liveProgress!)
-                            ? () => widget.sender.cancelBatch(
-                                _liveProgress!.transferId!,
-                              )
-                            : null,
+                      child: RepaintBoundary(
+                        child: ValueListenableBuilder(
+                          valueListenable: _liveProgress,
+                          builder: (context, progress, _) => progress == null
+                              ? const SizedBox.shrink()
+                              : _LiveTransferCard(
+                                  progress: progress,
+                                  onCancel: _canCancelLive(progress)
+                                      ? () => widget.sender.cancelBatch(
+                                          progress.transferId!,
+                                        )
+                                      : null,
+                                ),
+                        ),
                       ),
                     ),
                   ),
@@ -344,7 +391,6 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
                       itemBuilder: (_, index) {
                         final batch = entry.value[index];
                         final canSelect = _canRemoveFromHistory(batch);
-                        final openable = _openable(batch);
                         return _TransferRow(
                           batch: batch,
                           onRetry: _retryCallback(batch),
@@ -353,12 +399,9 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
                           onOpenSettings: widget.onOpenSettings,
                           onTap: selectionMode && canSelect
                               ? () => _toggleSelection(batch)
-                              : openable != null
-                              ? () => unawaited(_open(openable))
-                              : () => _showBatchDetails(batch),
-                          onDetails: openable == null
-                              ? null
-                              : () => _showBatchDetails(batch),
+                              : () => _openOrShowDetails(batch),
+                          offersDetails: () => _openable(batch) != null,
+                          onDetails: () => _showBatchDetails(batch),
                           onLongPress: canSelect
                               ? () => _toggleSelection(batch)
                               : null,
@@ -603,11 +646,12 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     });
   }
 
-  bool _matchesDateFilter(PhoneTransferBatch batch) {
+  bool _matchesDateFilter(PhoneTransferBatch batch, DateTime now) {
+    if (_dateFilter == _DateFilter.all) return true;
     final date = DateTime.fromMillisecondsSinceEpoch(
       batch.createdAtMs,
     ).toLocal();
-    final days = _calendarDayDifference(DateTime.now(), date);
+    final days = _calendarDayDifference(now, date);
     return switch (_dateFilter) {
       _DateFilter.all => true,
       _DateFilter.today => days == 0,
@@ -764,6 +808,13 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     if (file.status != PhoneTransferStatus.completed) return null;
     if (!(widget.canUseFileAction?.call(file) ?? true)) return null;
     return file;
+  }
+
+  /// Whether the file is still there is found out by opening it, which is too
+  /// slow to do for every row on every frame of a scroll, so a tap asks.
+  void _openOrShowDetails(PhoneTransferBatch batch) {
+    final openable = _openable(batch);
+    unawaited(openable == null ? _showBatchDetails(batch) : _open(openable));
   }
 
   Future<void> _open(PhoneTransferFile file) async {

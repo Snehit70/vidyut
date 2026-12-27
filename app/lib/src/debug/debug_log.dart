@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
@@ -32,7 +33,14 @@ class DebugLog extends ChangeNotifier {
   final int capacity;
   final DateTime Function() clock;
   final _entries = ListQueue<DebugLogEntry>();
+
+  /// [_entries] as stored, kept alongside so a write does not encode the whole
+  /// log again for one new event.
+  final _rows = ListQueue<String>();
+  bool _writing = false;
+  bool _writeAgain = false;
   bool _loaded = false;
+  bool _loading = false;
   static const _storageKey = 'vidyut.debug.log.v1';
 
   /// Entries oldest-first.
@@ -41,8 +49,19 @@ class DebugLog extends ChangeNotifier {
   Future<void> load() async {
     if (_loaded) return;
     _loaded = true;
+    _loading = true;
+    try {
+      await _readStored();
+    } finally {
+      _loading = false;
+      if (_writeAgain) _persist();
+    }
+  }
+
+  Future<void> _readStored() async {
     final preferences = await SharedPreferences.getInstance();
     final rows = preferences.getStringList(_storageKey) ?? const [];
+    final stored = <DebugLogEntry>[];
     for (final row in rows) {
       try {
         final json = jsonDecode(row);
@@ -55,7 +74,7 @@ class DebugLog extends ChangeNotifier {
         if (timestamp == null || category is! String || message is! String) {
           continue;
         }
-        _entries.addLast(
+        stored.add(
           DebugLogEntry(
             timestamp: timestamp,
             category: category,
@@ -67,19 +86,24 @@ class DebugLog extends ChangeNotifier {
         // Ignore a damaged row and retain the rest of the support trail.
       }
     }
+    // Events logged while this was reading are newer than all of it.
+    for (final entry in stored.reversed) {
+      _entries.addFirst(entry);
+      _rows.addFirst(_encode(entry));
+    }
     _trim();
     notifyListeners();
   }
 
   void add(String category, String message, {bool isError = false}) {
-    _entries.addLast(
-      DebugLogEntry(
-        timestamp: clock(),
-        category: category,
-        message: message,
-        isError: isError,
-      ),
+    final entry = DebugLogEntry(
+      timestamp: clock(),
+      category: category,
+      message: message,
+      isError: isError,
     );
+    _entries.addLast(entry);
+    _rows.addLast(_encode(entry));
     _trim();
     notifyListeners();
     _persist();
@@ -88,6 +112,7 @@ class DebugLog extends ChangeNotifier {
   void clear() {
     if (_entries.isEmpty) return;
     _entries.clear();
+    _rows.clear();
     notifyListeners();
     _persist();
   }
@@ -106,23 +131,39 @@ class DebugLog extends ChangeNotifier {
   void _trim() {
     while (_entries.length > capacity) {
       _entries.removeFirst();
+      _rows.removeFirst();
     }
   }
 
+  static String _encode(DebugLogEntry entry) => jsonEncode({
+    'timestamp': entry.timestamp.toIso8601String(),
+    'category': entry.category,
+    'message': entry.message,
+    'isError': entry.isError,
+  });
+
+  /// Saves the log. A burst of events shares writes: whatever arrives while
+  /// one is under way goes out together in the next. Nothing is written while
+  /// the stored log is being read, because that would replace it.
   void _persist() {
-    final rows = _entries
-        .map(
-          (entry) => jsonEncode({
-            'timestamp': entry.timestamp.toIso8601String(),
-            'category': entry.category,
-            'message': entry.message,
-            'isError': entry.isError,
-          }),
-        )
-        .toList();
-    SharedPreferences.getInstance().then(
-      (preferences) => preferences.setStringList(_storageKey, rows),
-    );
+    if (_writing || _loading) {
+      _writeAgain = true;
+      return;
+    }
+    _writing = true;
+    unawaited(_write());
+  }
+
+  Future<void> _write() async {
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      do {
+        _writeAgain = false;
+        await preferences.setStringList(_storageKey, _rows.toList());
+      } while (_writeAgain);
+    } finally {
+      _writing = false;
+    }
   }
 }
 

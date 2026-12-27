@@ -17,13 +17,18 @@ void main() {
     FutureOr<Map<String, Object?>?> Function(Map<String, Object?> request)
     answer, {
     bool sharesFolders = true,
+    bool answersHello = true,
     Duration requestTimeout = const Duration(seconds: 5),
   }) {
     laptops = [];
     return LaptopFileBrowser(
       pairing: _pairing,
       connectionFactory: (pairing) {
-        final laptop = _FakeLaptop(answer, sharesFolders: sharesFolders);
+        final laptop = _FakeLaptop(
+          answer,
+          sharesFolders: sharesFolders,
+          answersHello: answersHello,
+        );
         laptops.add(laptop);
         return RelayConnection(
           pairing: pairing,
@@ -256,12 +261,45 @@ void main() {
       await files.close();
     },
   );
+
+  test('leaving while still connecting closes that connection', () async {
+    final files = browser((request) => null, answersHello: false);
+    unawaited(files.roots().then((_) {}, onError: (_) {}));
+    await pumpEventQueue();
+
+    await files.close();
+
+    expect(laptops.single.closed, isTrue);
+  });
+
+  test('an address that cannot be dialled is an offline laptop', () async {
+    final files = LaptopFileBrowser(
+      pairing: _pairing,
+      connectionFactory: (_) => throw const FormatException('bad host'),
+    );
+
+    await expectLater(
+      files.roots(),
+      throwsA(
+        isA<BrowseFailure>().having(
+          (failure) => failure.code,
+          'code',
+          'offline',
+        ),
+      ),
+    );
+  });
 }
 
 /// Plays a laptop relay: proves itself, seals the session, and answers browse
 /// requests with [answer]. A null answer is never sent.
 class _FakeLaptop implements RelayTransport {
-  _FakeLaptop(this.answer, {required this.sharesFolders}) {
+  _FakeLaptop(
+    this.answer, {
+    required this.sharesFolders,
+    bool answersHello = true,
+  }) {
+    if (!answersHello) return;
     scheduleMicrotask(
       () => _deliver({
         'v': 1,
@@ -284,6 +322,7 @@ class _FakeLaptop implements RelayTransport {
   final _incoming = StreamController<Object?>();
   SessionSealer? _sealer;
   bool sawUnsealedControl = false;
+  bool closed = false;
 
   @override
   int? get closeCode => null;
@@ -352,6 +391,7 @@ class _FakeLaptop implements RelayTransport {
 
   @override
   Future<void> close() async {
+    closed = true;
     if (!_incoming.isClosed) await _incoming.close();
   }
 }

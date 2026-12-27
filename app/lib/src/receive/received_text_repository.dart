@@ -50,25 +50,40 @@ class ReceivedTextRepository {
   Future<void> _writeTail = Future<void>.value();
 
   Future<void> saveLatest(String text, {String? id}) {
-    final next = _writeTail.then((_) async {
+    return _enqueue(() async {
       await _storage.write(_latestTextKey, text);
-      if (id == null) return;
-      final history = _decodeHistory(await _storage.read(_historyKey));
-      history.removeWhere((entry) => entry['id'] == id);
-      history.insert(0, {'id': id, 'text': text});
-      final retained = <Map<String, String>>[];
-      for (final entry in history) {
-        final candidate = [...retained, entry];
-        if (utf8.encode(jsonEncode(candidate)).length > _maxHistoryBytes) {
-          break;
-        }
-        retained.add(entry);
-        if (retained.length == 30) break;
-      }
-      await _storage.write(_historyKey, jsonEncode(retained));
+      if (id != null) await _addToHistory(id, text);
     });
+  }
+
+  /// Keeps a text that a newer copy has already replaced, so Activity can
+  /// still copy it, without making it the latest.
+  Future<void> saveToHistory(String text, {required String id}) {
+    return _enqueue(() => _addToHistory(id, text));
+  }
+
+  Future<void> _enqueue(Future<void> Function() write) {
+    final next = _writeTail.then((_) => write());
     _writeTail = next.catchError((_) {});
     return next;
+  }
+
+  Future<void> _addToHistory(String id, String text) async {
+    final history = _decodeHistory(await _storage.read(_historyKey));
+    history.removeWhere((entry) => entry['id'] == id);
+    history.insert(0, {'id': id, 'text': text});
+    // Each entry is encoded once and the array joined from the pieces, so a
+    // full history costs one pass rather than one per entry.
+    final retained = <String>[];
+    var bytes = 2; // The brackets.
+    for (final entry in history) {
+      final encoded = jsonEncode(entry);
+      bytes += utf8.encode(encoded).length + (retained.isEmpty ? 0 : 1);
+      if (bytes > _maxHistoryBytes) break;
+      retained.add(encoded);
+      if (retained.length == 30) break;
+    }
+    await _storage.write(_historyKey, '[${retained.join(',')}]');
   }
 
   Future<String?> loadLatest() => _storage.read(_latestTextKey);

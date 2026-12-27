@@ -21,11 +21,11 @@ export async function encryptPayload(
   const ciphertext = await crypto.subtle.encrypt(
     {
       name: "AES-GCM",
-      iv: toArrayBuffer(nonceBytes),
+      iv: bufferSource(nonceBytes),
       additionalData: associatedData(frameMetadata),
     },
     key,
-    toArrayBuffer(plaintext),
+    bufferSource(plaintext),
   );
 
   return {
@@ -39,11 +39,11 @@ export async function decryptPayload(frame: PayloadFrame, pairingSecret: string)
   const plaintext = await crypto.subtle.decrypt(
     {
       name: "AES-GCM",
-      iv: toArrayBuffer(fromBase64(frame.nonce)),
+      iv: bufferSource(fromBase64(frame.nonce)),
       additionalData: associatedData(frame),
     },
     key,
-    toArrayBuffer(fromBase64(frame.payload)),
+    bufferSource(fromBase64(frame.payload)),
   );
   return new Uint8Array(plaintext);
 }
@@ -64,11 +64,11 @@ export async function encryptAlternative(
   const ciphertext = await crypto.subtle.encrypt(
     {
       name: "AES-GCM",
-      iv: toArrayBuffer(nonceBytes),
+      iv: bufferSource(nonceBytes),
       additionalData: alternativeAssociatedData(frame, mime, nonce),
     },
     key,
-    toArrayBuffer(plaintext),
+    bufferSource(plaintext),
   );
   return { mime, nonce, payload: toBase64(new Uint8Array(ciphertext)) };
 }
@@ -82,11 +82,11 @@ export async function decryptAlternative(
   const plaintext = await crypto.subtle.decrypt(
     {
       name: "AES-GCM",
-      iv: toArrayBuffer(fromBase64(alternative.nonce)),
+      iv: bufferSource(fromBase64(alternative.nonce)),
       additionalData: alternativeAssociatedData(frame, alternative.mime, alternative.nonce),
     },
     key,
-    toArrayBuffer(fromBase64(alternative.payload)),
+    bufferSource(fromBase64(alternative.payload)),
   );
   return new Uint8Array(plaintext);
 }
@@ -127,8 +127,8 @@ function derivePayloadKey(pairingSecret: string): Promise<CryptoKey> {
   return key;
 }
 
-function associatedData(frame: Omit<PayloadFrame, "payload">): ArrayBuffer {
-  return toArrayBuffer(textEncoder.encode(
+function associatedData(frame: Omit<PayloadFrame, "payload">): Uint8Array<ArrayBuffer> {
+  return bufferSource(textEncoder.encode(
     JSON.stringify({
       v: frame.v,
       type: frame.type,
@@ -140,22 +140,23 @@ function associatedData(frame: Omit<PayloadFrame, "payload">): ArrayBuffer {
   ));
 }
 
-function alternativeAssociatedData(frame: PayloadFrame, mime: string, nonce: string): ArrayBuffer {
-  return toArrayBuffer(textEncoder.encode(
+function alternativeAssociatedData(frame: PayloadFrame, mime: string, nonce: string): Uint8Array<ArrayBuffer> {
+  return bufferSource(textEncoder.encode(
     JSON.stringify({ v: 1, kind: "alt", mime, nonce, frameNonce: frame.nonce }),
   ));
 }
 
+// These three pass views, not copies: a payload can be 25 MB, and each copy of
+// it costs as much as encrypting it.
 function toBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("base64");
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
 }
 
 function fromBase64(value: string): Uint8Array {
-  return new Uint8Array(Buffer.from(value, "base64"));
+  return Buffer.from(value, "base64");
 }
 
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
+/** WebCrypto takes any view; only its types insist the memory is not shared. */
+function bufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes as Uint8Array<ArrayBuffer>;
 }

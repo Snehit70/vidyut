@@ -35,6 +35,12 @@ echo "Building relay binary..."
 mkdir -p "$bin_dir" "$unit_dir" "$applications_dir" "$autostart_dir" \
   "$kde_services_dir" "$nautilus_scripts_dir"
 install -m 755 "$repo_root/dist/vidyut-relay" "$bin_dir/vidyut-relay"
+clip_bin="$repo_root/src-clip/target/release/vidyut-clip"
+if [[ -x "$clip_bin" ]]; then
+  install -m 755 "$clip_bin" "$bin_dir/vidyut-clip"
+else
+  echo "note: vidyut-clip is not built, so phone images reach the clipboard a little later. Run bun run build:clip, then re-run this installer." >&2
+fi
 install -m 755 "$repo_root/scripts/vidyut-send" "$bin_dir/vidyut-send"
 install -m 755 "$repo_root/scripts/vidyut-transfer-history" "$bin_dir/vidyut-transfer-history"
 install -m 644 "$repo_root/packaging/systemd/vidyut-relay.service" "$unit_dir/vidyut-relay.service"

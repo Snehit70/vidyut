@@ -6,6 +6,7 @@ import {
   type ProcessRunner,
   type RunOptions,
 } from "../src/relay/clipboard";
+import { jpegHeaders, ppm, readPng } from "./jpeg-fixtures";
 
 class FakeRunner implements ProcessRunner {
   calls: Array<{ command: string; args: string[]; input?: Uint8Array; options?: RunOptions }> = [];
@@ -64,13 +65,18 @@ describe("Wayland clipboard adapter", () => {
     const runner = new FakeRunner();
     const jpeg = new Uint8Array([0xff, 0xd8, 0xff]);
     const png = new Uint8Array([137, 80, 78, 71]);
-    runner.outputs.set("magick - png:-", png);
+    runner.outputs.set("magick - -quality 11 png:-", png);
     const clipboard = createWaylandClipboardAdapter(runner);
 
     await clipboard.write({ type: "image", mime: "image/jpeg", data: jpeg });
 
     expect(runner.calls).toEqual([
-      { command: "magick", args: ["-", "png:-"], input: jpeg },
+      {
+        command: "magick",
+        args: ["-", "-quality", "11", "png:-"],
+        input: jpeg,
+        options: { timeoutMs: 30_000 },
+      },
       {
         command: "wl-copy",
         args: ["--type", "image/png"],
@@ -78,6 +84,124 @@ describe("Wayland clipboard adapter", () => {
         options: { detachOutput: true },
       },
     ]);
+  });
+
+  test("converts an ordinary JPEG with djpeg", async () => {
+    const runner = new FakeRunner();
+    runner.outputs.set("djpeg -rgb -pnm", ppm(1, 1, [10, 20, 30]));
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    await clipboard.write({ type: "image", mime: "image/jpeg", data: jpegHeaders() });
+
+    expect(runner.calls.map((call) => call.command)).toEqual(["djpeg", "wl-copy"]);
+    expect(runner.calls[1]!.args).toEqual(["--type", "image/png"]);
+    expect(readPng(runner.calls[1]!.input!).pixels).toEqual([10, 20, 30]);
+  });
+
+  test("uses ImageMagick when djpeg cannot convert the image", async () => {
+    const runner = new FakeRunner();
+    const png = new Uint8Array([137, 80, 78, 71]);
+    runner.exitCodes.set("djpeg -rgb -pnm", 2);
+    runner.outputs.set("magick - -quality 11 png:-", png);
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    await clipboard.write({ type: "image", mime: "image/jpeg", data: jpegHeaders() });
+
+    expect(runner.calls.map((call) => call.command)).toEqual(["djpeg", "magick", "wl-copy"]);
+    expect(runner.calls[2]!.input).toEqual(png);
+  });
+
+  test("puts a JPEG on the clipboard before its PNG is ready", async () => {
+    const runner = new FakeRunner();
+    let finishConversion = () => {};
+    const converting = new Promise<void>((resolve) => {
+      finishConversion = resolve;
+    });
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, input, options) => {
+      const result = await run(command, args, input, options);
+      if (command === "djpeg") await converting;
+      return result;
+    };
+    runner.outputs.set("djpeg -rgb -pnm", ppm(1, 1, [10, 20, 30]));
+    const offers: Array<{ mime: string; data: Uint8Array }> = [];
+    const clipboard = createWaylandClipboardAdapter(runner, async (image) => {
+      offers.push(image);
+      return true;
+    });
+    const jpeg = jpegHeaders();
+
+    const written = await clipboard.write({ type: "image", mime: "image/*", data: jpeg });
+
+    expect(offers).toEqual([{ mime: "image/jpeg", data: jpeg }]);
+    finishConversion();
+    expect(readPng((await written!.png)!).pixels).toEqual([10, 20, 30]);
+    expect(runner.calls.map((call) => call.command)).toEqual(["djpeg"]);
+  });
+
+  test("leaves the JPEG alone on the clipboard when its PNG cannot be made", async () => {
+    const runner = new FakeRunner();
+    runner.exitCodes.set("djpeg -rgb -pnm", 1);
+    runner.exitCodes.set("magick - -quality 11 png:-", 1);
+    const clipboard = createWaylandClipboardAdapter(runner, async () => true);
+
+    const written = await clipboard.write({ type: "image", mime: "image/jpeg", data: jpegHeaders() });
+    expect(await written!.png).toBeUndefined();
+    await Bun.sleep(0);
+
+    expect(runner.calls.at(-1)).toMatchObject({ command: "wl-copy", args: ["--type", "image/jpeg"] });
+  });
+
+  test("converts first when the image cannot be offered early", async () => {
+    const runner = new FakeRunner();
+    runner.outputs.set("djpeg -rgb -pnm", ppm(1, 1, [10, 20, 30]));
+    const clipboard = createWaylandClipboardAdapter(runner, async () => false);
+
+    await clipboard.write({ type: "image", mime: "image/jpeg", data: jpegHeaders() });
+
+    expect(runner.calls.at(-1)).toMatchObject({ command: "wl-copy", args: ["--type", "image/png"] });
+  });
+
+  test("does not read back an image it put on the clipboard", async () => {
+    const runner = new FakeRunner();
+    runner.outputs.set(
+      "wl-paste --list-types",
+      new TextEncoder().encode("image/png\nimage/jpeg\napplication/x-vidyut-incoming\n"),
+    );
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    expect(await clipboard.read()).toBeUndefined();
+    expect(runner.calls).toHaveLength(1);
+  });
+
+  test("a conversion in progress neither delays reads nor overwrites what replaced it", async () => {
+    const runner = new FakeRunner();
+    let finishConversion = () => {};
+    const converting = new Promise<void>((resolve) => {
+      finishConversion = resolve;
+    });
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, input, options) => {
+      const result = await run(command, args, input, options);
+      if (command === "magick") await converting;
+      return result;
+    };
+    runner.outputs.set("wl-paste --list-types", new TextEncoder().encode("text/plain\n"));
+    runner.outputs.set("wl-paste --type text/plain -n", new TextEncoder().encode("newer copy"));
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    let current = true;
+    const write = clipboard.write(
+      { type: "image", mime: "image/jpeg", data: new Uint8Array([0xff, 0xd8, 0xff]) },
+      () => current,
+    );
+    const read = await clipboard.read();
+    expect(new TextDecoder().decode(read?.data)).toBe("newer copy");
+
+    current = false;
+    finishConversion();
+    await write;
+    expect(runner.calls.some((call) => call.command === "wl-copy")).toBe(false);
   });
 
   test("writes PNG images directly without re-encoding", async () => {
@@ -100,7 +224,7 @@ describe("Wayland clipboard adapter", () => {
   test("falls back to the original bytes when re-encoding fails", async () => {
     const runner = new FakeRunner();
     const jpeg = new Uint8Array([0xff, 0xd8, 0xff]);
-    runner.exitCodes.set("magick - png:-", 1);
+    runner.exitCodes.set("magick - -quality 11 png:-", 1);
     const clipboard = createWaylandClipboardAdapter(runner);
 
     await clipboard.write({ type: "image", mime: "image/jpeg", data: jpeg });

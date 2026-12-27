@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -10,7 +12,7 @@ import '../shared/wire.dart';
 
 /// The paired operational surface: sync truth, one explicit file action, and
 /// the latest activity. Pairing and setup recovery stay outside this surface.
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
     required this.connectionStatus,
@@ -31,7 +33,10 @@ class HomeScreen extends StatelessWidget {
 
   final ConnectionStatus connectionStatus;
   final RelayHealth? relayHealth;
-  final LaptopTelemetry? laptopTelemetry;
+
+  /// The laptop's latest reading. A new one lands every five seconds, so only
+  /// the telemetry section listens to it.
+  final ValueListenable<LaptopTelemetry?>? laptopTelemetry;
   final LastActivity? lastActivity;
   final PhoneClipboardPause clipboardPause;
   final VoidCallback onOpenFiles;
@@ -48,18 +53,70 @@ class HomeScreen extends StatelessWidget {
   final VoidCallback? onToggleMirror;
 
   @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+  final _clock = _HomeClock();
+  late bool _inForeground = _showsApp(WidgetsBinding.instance.lifecycleState);
+  bool _onTop = true;
+
+  // Inactive still shows the app (notification shade, split screen).
+  static bool _showsApp(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Off under an opaque route. Coming back rebuilds this screen, which reads
+    // the time afresh.
+    _onTop = TickerMode.valuesOf(context).enabled;
+    _clock.running = _onTop && _inForeground;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final wasInForeground = _inForeground;
+    _inForeground = _showsApp(state);
+    _clock.running = _onTop && _inForeground;
+    if (_inForeground && !wasInForeground) _clock.tick();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _clock.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final HomeScreen(
+      :connectionStatus,
+      :relayHealth,
+      :laptopTelemetry,
+      :lastActivity,
+      :clipboardPause,
+      :onOpenFiles,
+      :onOpenSettings,
+      :onOpenRecentActivity,
+      :onOpenConnectionDetails,
+      :onSendClipboard,
+      :setupBannerLabel,
+      :onOpenSetup,
+      :mirroring,
+      :onToggleMirror,
+    ) = widget;
+    final connected = connectionStatus == ConnectionStatus.connected;
     final expanded = MediaQuery.sizeOf(context).width >= 600;
-    final state = _HomeSyncState.from(
-      connectionStatus: connectionStatus,
-      relayHealth: relayHealth,
-      clipboardPause: clipboardPause,
-      formatTime: (time) => MaterialLocalizations.of(
-        context,
-      ).formatTimeOfDay(TimeOfDay.fromDateTime(time)),
-      scheme: Theme.of(context).colorScheme,
-      statusColors: VidyutStatusColors.of(context),
-    );
 
     return Scaffold(
       appBar: AppBar(
@@ -70,6 +127,8 @@ class HomeScreen extends StatelessWidget {
               'assets/icon/icon-legacy.png',
               width: 28,
               height: 28,
+              // The file is 1024 px square, 4 MB once decoded.
+              cacheWidth: (28 * MediaQuery.devicePixelRatioOf(context)).round(),
               fit: BoxFit.contain,
             ),
             const SizedBox(width: 10),
@@ -97,7 +156,24 @@ class HomeScreen extends StatelessWidget {
             final content = ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
               children: [
-                _SyncStatusPanel(state: state, onTap: onOpenConnectionDetails),
+                _Watch(
+                  listenable: _clock,
+                  select: () => clipboardPause.activeAt(DateTime.now()),
+                  builder: (context, phonePaused) => _SyncStatusPanel(
+                    state: _HomeSyncState.from(
+                      connectionStatus: connectionStatus,
+                      relayHealth: relayHealth,
+                      clipboardPause: clipboardPause,
+                      phonePaused: phonePaused,
+                      formatTime: (time) => MaterialLocalizations.of(
+                        context,
+                      ).formatTimeOfDay(TimeOfDay.fromDateTime(time)),
+                      scheme: Theme.of(context).colorScheme,
+                      statusColors: VidyutStatusColors.of(context),
+                    ),
+                    onTap: onOpenConnectionDetails,
+                  ),
+                ),
                 const SizedBox(height: 10),
                 // Files has its own entry in the nav, so the one action Home
                 // keeps is the one with no other way in: send what is copied.
@@ -109,28 +185,39 @@ class HomeScreen extends StatelessWidget {
                 if (onToggleMirror != null && mirroring != null) ...[
                   const SizedBox(height: 10),
                   _HomeMirrorControl(
-                    mirroring: mirroring!,
-                    onToggle: onToggleMirror!,
+                    mirroring: mirroring,
+                    onToggle: onToggleMirror,
                   ),
                 ],
                 const SizedBox(height: 12),
-                if (laptopTelemetry != null) ...[
-                  _LaptopTelemetrySection(
-                    telemetry: laptopTelemetry,
-                    connected: connectionStatus == ConnectionStatus.connected,
+                if (laptopTelemetry != null)
+                  _Watch(
+                    listenable: Listenable.merge([_clock, laptopTelemetry]),
+                    select: () => (
+                      laptopTelemetry.value,
+                      _isStale(laptopTelemetry.value),
+                    ),
+                    builder: (context, reading) => reading.$1 == null
+                        ? const SizedBox.shrink()
+                        : _LaptopTelemetrySection(
+                            telemetry: reading.$1,
+                            isStale: !connected || reading.$2,
+                            connected: connected,
+                          ),
                   ),
-                ],
                 const SizedBox(height: 12),
-                _LatestActivitySection(
-                  activity: lastActivity,
-                  onTap: onOpenRecentActivity,
+                _Watch(
+                  listenable: _clock,
+                  select: () => _activityLabel(lastActivity),
+                  builder: (context, label) => _LatestActivitySection(
+                    activity: lastActivity,
+                    label: label,
+                    onTap: onOpenRecentActivity,
+                  ),
                 ),
                 if (setupBannerLabel != null && onOpenSetup != null) ...[
                   const SizedBox(height: 10),
-                  _HomeSetupBanner(
-                    label: setupBannerLabel!,
-                    onTap: onOpenSetup!,
-                  ),
+                  _HomeSetupBanner(label: setupBannerLabel, onTap: onOpenSetup),
                 ],
                 if (constraints.maxWidth >= 600) const SizedBox(height: 8),
               ],
@@ -176,22 +263,102 @@ class HomeScreen extends StatelessWidget {
   }
 }
 
+/// Ticks every five seconds while the screen is in front of someone, for the
+/// parts that change as time passes. The foreground service keeps the process
+/// alive, so a timer left running would keep waking the phone all day.
+class _HomeClock extends ChangeNotifier {
+  Timer? _timer;
+
+  set running(bool value) {
+    if (value == (_timer != null)) return;
+    _timer?.cancel();
+    _timer = value
+        ? Timer.periodic(const Duration(seconds: 5), (_) => tick())
+        : null;
+  }
+
+  void tick() => notifyListeners();
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+}
+
+/// Rebuilds [builder] when [select] gives a new answer, not each time
+/// [listenable] speaks up.
+class _Watch<T> extends StatefulWidget {
+  const _Watch({
+    required this.listenable,
+    required this.select,
+    required this.builder,
+  });
+
+  final Listenable listenable;
+  final T Function() select;
+  final Widget Function(BuildContext context, T value) builder;
+
+  @override
+  State<_Watch<T>> createState() => _WatchState<T>();
+}
+
+class _WatchState<T> extends State<_Watch<T>> {
+  late T _value = widget.select();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.listenable.addListener(_check);
+  }
+
+  @override
+  void didUpdateWidget(_Watch<T> old) {
+    super.didUpdateWidget(old);
+    old.listenable.removeListener(_check);
+    widget.listenable.addListener(_check);
+    _value = widget.select();
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_check);
+    super.dispose();
+  }
+
+  void _check() {
+    final next = widget.select();
+    if (next != _value) setState(() => _value = next);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _value);
+}
+
+bool _isStale(LaptopTelemetry? telemetry) =>
+    telemetry == null ||
+    DateTime.now().millisecondsSinceEpoch - telemetry.ts > 10000;
+
+String _activityLabel(LastActivity? activity) => activity == null
+    ? 'Send a file or copy something to get started.'
+    : activity.outcome == ActivityOutcome.failed
+    ? 'Failed: ${activity.describe()}'
+    : activity.describe();
+
 class _LaptopTelemetrySection extends StatelessWidget {
   const _LaptopTelemetrySection({
     required this.telemetry,
+    required this.isStale,
     required this.connected,
   });
 
   final LaptopTelemetry? telemetry;
+  final bool isStale;
   final bool connected;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isStale =
-        !connected ||
-        telemetry == null ||
-        (DateTime.now().millisecondsSinceEpoch - telemetry!.ts > 10000);
 
     String resolveValue(String text, Object? metric) {
       if (isStale || metric == null) return 'Unavailable';
@@ -659,6 +826,7 @@ class _HomeSyncState {
     required ConnectionStatus connectionStatus,
     required RelayHealth? relayHealth,
     required PhoneClipboardPause clipboardPause,
+    required bool phonePaused,
     required String Function(DateTime time) formatTime,
     required ColorScheme scheme,
     required VidyutStatusColors statusColors,
@@ -686,7 +854,6 @@ class _HomeSyncState {
         );
       }
       // Degraded outranks paused: recovery needs doing either way.
-      final phonePaused = clipboardPause.activeAt(DateTime.now());
       if (phonePaused || relayHealth.clipboardPaused) {
         final until = phonePaused
             ? clipboardPause.until
@@ -754,6 +921,7 @@ class _SyncStatusPanel extends StatelessWidget {
       container: true,
       excludeSemantics: true,
       label: '${state.label}. ${state.description}',
+      onTap: onTap,
       child: Material(
         color: Theme.of(context).colorScheme.secondaryContainer,
         borderRadius: BorderRadius.circular(16),
@@ -869,24 +1037,24 @@ class _SearchDotState extends State<_SearchDot>
 }
 
 class _LatestActivitySection extends StatelessWidget {
-  const _LatestActivitySection({required this.activity, required this.onTap});
+  const _LatestActivitySection({
+    required this.activity,
+    required this.label,
+    required this.onTap,
+  });
 
   final LastActivity? activity;
+  final String label;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final textTheme = Theme.of(context).textTheme;
-    final activityLabel = activity == null
-        ? 'Send a file or copy something to get started.'
-        : activity!.outcome == ActivityOutcome.failed
-        ? 'Failed: ${activity!.describe()}'
-        : activity!.describe();
     return Semantics(
       button: true,
       container: true,
       excludeSemantics: true,
-      label: 'Latest activity. $activityLabel',
+      label: 'Latest activity. $label',
       onTap: onTap,
       child: Material(
         color: Colors.transparent,
@@ -900,7 +1068,7 @@ class _LatestActivitySection extends StatelessWidget {
               children: [
                 Text('Latest activity', style: textTheme.titleMedium),
                 const SizedBox(height: 8),
-                _ActivityRow(activity: activity),
+                _ActivityRow(activity: activity, label: label),
               ],
             ),
           ),
@@ -983,9 +1151,10 @@ class _HomeSetupBanner extends StatelessWidget {
 }
 
 class _ActivityRow extends StatelessWidget {
-  const _ActivityRow({required this.activity});
+  const _ActivityRow({required this.activity, required this.label});
 
   final LastActivity? activity;
+  final String label;
 
   @override
   Widget build(BuildContext context) {
@@ -1025,16 +1194,7 @@ class _ActivityRow extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                hasActivity
-                    ? failed
-                          ? 'Failed: ${activity!.describe()}'
-                          : activity!.describe()
-                    : 'Send a file or copy something to get started.',
-                style: textTheme.bodyMedium,
-              ),
-            ),
+            Expanded(child: Text(label, style: textTheme.bodyMedium)),
             if (hasActivity) ...[
               const SizedBox(width: 8),
               Icon(

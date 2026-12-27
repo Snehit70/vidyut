@@ -44,13 +44,13 @@ Open the Vidyut desktop shell and scan the pairing QR there. `journalctl --user 
 
 A newer GitHub release is installed with `dnf` or `apt`. There is no auto-update. Open releases in the desktop shell is a GitHub link. It does not download binaries.
 
-Build packages from this tree with `bun run build:relay`, `bun run build:shell`, then `bash scripts/build-linux-packages.sh` (`nfpm.yaml`).
+Build packages from this tree with `bun run build:relay`, `bun run build:shell`, `bun run build:clip`, then `bash scripts/build-linux-packages.sh` (`nfpm.yaml`).
 
 ## Relay prerequisites
 
 - A Linux Wayland session. X11 and headless are not supported.
 - `wl-clipboard` 2.3 or newer, so `wl-copy` and `wl-paste` exist. 2.3 added `ext-data-control-v1`, which KDE/KWin needs.
-- ImageMagick is recommended. Phone screenshots often arrive as JPEG, and most Linux apps only paste PNG. The relay re-encodes when `magick` is present.
+- ImageMagick is recommended. Phone screenshots often arrive as JPEG, and most Linux apps only paste PNG. The relay re-encodes when `magick` is present, and faster when `djpeg` (libjpeg-turbo) is too.
 - Bun 1.3.3 to build and test. The installed binary does not need Bun at runtime.
 
 ## Run the relay
@@ -77,7 +77,7 @@ The relay refuses to start if the configured port is already in use. It also adv
 bun run install:relay
 ```
 
-That compiles `dist/vidyut-relay`, installs it to `~/.local/bin/`, enables the `systemd --user` unit, and starts it with your graphical session. It also installs Send with Vidyut for Dolphin and Nautilus. If you have already run `bun run build:shell`, it installs the Tauri desktop shell and autostart entry. The shell is a window and tray around `http://127.0.0.1:17321/`. It is not the Relay.
+That compiles `dist/vidyut-relay`, installs it to `~/.local/bin/`, enables the `systemd --user` unit, and starts it with your graphical session. It also installs Send with Vidyut for Dolphin and Nautilus. If you have already run `bun run build:shell`, it installs the Tauri desktop shell and autostart entry. After `bun run build:clip` it also installs `vidyut-clip`, which puts phone images on the clipboard sooner. The shell is a window and tray around `http://127.0.0.1:17321/`. It is not the Relay.
 
 See `docs/INSTALL.md` for the `.rpm`/`.deb` path, pairing in the desktop shell, firewall notes, and service commands.
 
@@ -101,4 +101,5 @@ bun run typecheck
 bun test
 bun run build:relay
 bun run build:shell
+bun run build:clip
 ```

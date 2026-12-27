@@ -8,13 +8,23 @@ import android.util.DisplayMetrics
 import android.view.Display
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** The size the screen is encoded at, and the density the virtual display uses. */
 internal data class EncoderSize(val width: Int, val height: Int, val densityDpi: Int) {
-    /** Enough bits for sharp text on a LAN; the relay window scales it up. */
-    val bitRate: Int get() = (width.toLong() * height * 6).coerceIn(2_000_000L, 16_000_000L).toInt()
+    /**
+     * Enough bits for sharp text on a LAN; the relay window scales it up.
+     * Frames at a higher rate differ less from each other, so twice the
+     * frames do not need twice the bits.
+     */
+    fun bitRate(frameRate: Int): Int {
+        val base = (width.toLong() * height * 6).coerceIn(2_000_000L, 16_000_000L)
+        return (base * sqrt(max(frameRate, DEFAULT_FRAME_RATE) / DEFAULT_FRAME_RATE.toDouble())).toInt()
+    }
 
     companion object {
+        const val DEFAULT_FRAME_RATE = 30
+
         /** The long side is capped here before the encoder's own limits apply. */
         private const val MAX_LONG_SIDE = 1920
 

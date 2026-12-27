@@ -55,6 +55,28 @@ describe("mDNS advertisement", () => {
     expect(responder.destroyed).toBe(true);
   });
 
+  test("answers with the address the laptop has now, not the one it started with", () => {
+    const responder = new FakeMdnsResponder();
+    let addresses: string[] = [];
+    startMdnsAdvertisement({
+      responder,
+      instanceName: "Vidyut Laptop",
+      hostName: "vidyut-laptop",
+      port: 17321,
+      addresses: () => addresses,
+    });
+
+    addresses = ["10.0.0.7"];
+    responder.queryHandler?.({ questions: [{ name: "vidyut-laptop.local", type: "A" }] });
+
+    expect(responder.responses.at(-1)).toContainEqual({
+      name: "vidyut-laptop.local",
+      type: "A",
+      ttl: 120,
+      data: "10.0.0.7",
+    });
+  });
+
   test("does not answer unrelated mDNS questions", () => {
     const responder = new FakeMdnsResponder();
     startMdnsAdvertisement({

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:screenshot_observer/screenshot_observer.dart';
@@ -21,20 +23,30 @@ class FakeSetupActions implements SetupActions {
   ScreenshotAccessLevel photosAfterRequest = ScreenshotAccessLevel.full;
   final opened = <String>[];
 
+  /// Holds back every status answer while set.
+  Completer<void>? gate;
+  int asking = 0;
+
+  Future<T> _answer<T>(T Function() value) async {
+    asking++;
+    await gate?.future;
+    return value();
+  }
+
   @override
-  Future<bool> notificationsGranted() async => notifications;
+  Future<bool> notificationsGranted() => _answer(() => notifications);
 
   @override
   Future<void> requestNotifications() async => notifications = true;
 
   @override
-  Future<ScreenshotAccessLevel> photosAccess() async => photos;
+  Future<ScreenshotAccessLevel> photosAccess() => _answer(() => photos);
 
   @override
   Future<void> requestPhotos() async => photos = photosAfterRequest;
 
   @override
-  Future<bool> batteryExempt() async => battery;
+  Future<bool> batteryExempt() => _answer(() => battery);
 
   @override
   Future<void> requestBatteryExemption() async => battery = true;
@@ -43,7 +55,7 @@ class FakeSetupActions implements SetupActions {
   Future<void> openAppSettings() async => opened.add('app-settings');
 
   @override
-  Future<bool> isMiui() async => miui;
+  Future<bool> isMiui() => _answer(() => miui);
 
   @override
   Future<void> openAutostartSettings() async => opened.add('autostart');
@@ -155,6 +167,30 @@ void main() {
     });
   });
 
+  test('SetupStatusLoader asks the platform everything at once', () async {
+    final actions = FakeSetupActions()
+      ..battery = true
+      ..miui = true
+      ..gate = Completer<void>();
+    final settings = AppSettingsRepository(MemoryAppSettingsStorage());
+    await settings.saveMiuiSetupFlag(MiuiSetupFlag.clipboard, true);
+    final loading = SetupStatusLoader(
+      actions: actions,
+      settingsRepository: settings,
+      pairingRepository: PairingRepository(MemoryPairingStorage()),
+    ).load();
+    await pumpEventQueue();
+    expect(actions.asking, 4);
+
+    actions.gate!.complete();
+    final status = await loading;
+    expect(status.batteryExempt, isTrue);
+    expect(status.notificationsGranted, isFalse);
+    expect(status.isMiui, isTrue);
+    expect(status.miuiFlags[MiuiSetupFlag.clipboard], isTrue);
+    expect(status.paired, isFalse);
+  });
+
   group('OnboardingWizard', () {
     late FakeSetupActions actions;
     late AppSettingsRepository settingsRepository;
@@ -238,6 +274,22 @@ void main() {
       await tester.tap(find.text('Allow'));
       await tester.pumpAndSettle();
       expect(find.text('Connect to your laptop'), findsOneWidget);
+    });
+
+    testWidgets('a grant found twice moves on by one step', (tester) async {
+      await tester.pumpWidget(wizard());
+      await tester.pumpAndSettle();
+
+      // The system dialog closing resumes the app while the button's own
+      // check is still running.
+      actions.gate = Completer<void>();
+      await tester.tap(find.text('Allow'));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      actions.gate!.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Spot your screenshots'), findsOneWidget);
     });
 
     testWidgets('partial photos grant flips to the recovery state (D3)', (

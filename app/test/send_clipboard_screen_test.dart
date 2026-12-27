@@ -102,6 +102,46 @@ void main() {
     expect(activity!.excerpt, 'hello from phone');
     expect(activity.direction, ActivityDirection.sent);
   });
+
+  testWidgets('a clipboard read that throws ends with a way to retry', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SendClipboardScreen(
+          clipboardReader: const ThrowingClipboardReader(),
+          publisher: FakeSharePublisher(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.text('Could not send the clipboard.'), findsOneWidget);
+    expect(find.text('Try again'), findsOneWidget);
+  });
+
+  testWidgets('says sent even when the activity cannot be recorded', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: SendClipboardScreen(
+          clipboardReader: const FakeClipboardReader('text'),
+          publisher: FakeSharePublisher(),
+          lastActivityRepository: LastActivityRepository(
+            FailingActivityStorage(),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Clipboard sent to laptop.'), findsOneWidget);
+    expect(find.text('Try again'), findsNothing);
+  });
 }
 
 class FakeSharePublisher implements ClipboardSharePublisher {
@@ -138,4 +178,17 @@ class SequenceClipboardReader implements ClipboardReader {
     _reads += 1;
     return value;
   }
+}
+
+class ThrowingClipboardReader implements ClipboardReader {
+  const ThrowingClipboardReader();
+
+  @override
+  Future<String?> readText() async => throw StateError('no clipboard');
+}
+
+class FailingActivityStorage extends MemoryLastActivityStorage {
+  @override
+  Future<void> write(String key, String value) async =>
+      throw StateError('keystore unavailable');
 }

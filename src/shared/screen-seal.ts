@@ -50,10 +50,10 @@ export class ScreenRecordOpener {
     const sealed = Buffer.from(record.buffer, record.byteOffset, record.byteLength);
     const decipher = createDecipheriv("aes-256-gcm", this.#key, screenNonce(this.#counter));
     decipher.setAuthTag(sealed.subarray(sealed.byteLength - screenTagBytes));
-    const plaintext = Buffer.concat([
-      decipher.update(sealed.subarray(0, sealed.byteLength - screenTagBytes)),
-      decipher.final(),
-    ]);
+    // GCM is a stream mode, so update() returns every byte and final() only
+    // checks the tag. Nothing is returned until it has.
+    const plaintext = decipher.update(sealed.subarray(0, sealed.byteLength - screenTagBytes));
+    decipher.final();
     this.#counter += 1n;
     return plaintext;
   }

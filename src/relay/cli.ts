@@ -2,10 +2,11 @@
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { createImageOffer } from "./clip-helper";
 import { BunProcessRunner, createWaylandClipboardAdapter } from "./clipboard";
 import { startClipboardSync, type ClipboardHealth } from "./clipboard-sync";
 import { ClipboardPause, withPause } from "./clipboard-pause";
-import { loadOrCreateRelayConfig, writeRelayConfig, type LogLevel } from "./config";
+import { loadOrCreateRelayConfig, RelayConfigFile, type LogLevel } from "./config";
 import { createLogger } from "./logger";
 import { startMdnsAdvertisement } from "./mdns";
 import { getLanIPv4Addresses, getPairingHost } from "./network";
@@ -42,12 +43,12 @@ interface CliOptions {
 
 const options = parseArgs(Bun.argv.slice(2));
 const config = await loadOrCreateRelayConfig(options.configPath);
+const configFile = new RelayConfigFile(options.configPath, config);
 const host = options.host;
 const port = options.port ?? config.port;
 const maxPayloadBytes = options.maxPayloadBytes ?? config.maxPayloadBytes;
 const logLevel = options.logLevel ?? config.logLevel;
 const logger = createLogger(logLevel);
-const pairingHost = getPairingHost(host);
 const relayName = hostname().trim() || "Vidyut Relay";
 const pairingSecret = { value: config.pairingSecret };
 
@@ -87,10 +88,7 @@ const laptopBrowser = new LaptopBrowser({ folders: config.sharedFolders });
 const sharedFolders = new SharedFolders(
   config.sharedFolders,
   (folders) => laptopBrowser.setFolders(folders),
-  async (folders) => {
-    await writeRelayConfig(options.configPath, { ...config, sharedFolders: folders });
-    config.sharedFolders = folders;
-  },
+  (folders) => configFile.update({ sharedFolders: folders }),
 );
 const transferCoordinator = new TransferCoordinator({
   queue: transferQueue,
@@ -116,16 +114,13 @@ relay = await createRelay({
   hostname: host,
   port,
   pairingSecret,
-  pairingHost,
+  pairingHost: () => getPairingHost(host),
   maxPayloadBytes,
   logger,
   relayName,
   clipboardHealth: () => withPause(clipboardHealth, clipboardPause),
   clipboardPause,
-  persistPairingSecret: async (secret) => {
-    config.pairingSecret = secret;
-    await writeRelayConfig(options.configPath, config);
-  },
+  persistPairingSecret: (secret) => configFile.update({ pairingSecret: secret }),
   transferSnapshot: () => transferQueue.snapshot(),
   enqueueLaptopFiles: (paths) => transferCoordinator.enqueueLaptopFiles(paths),
   transferControl: (message, sourceDeviceId) =>
@@ -156,7 +151,7 @@ await transferCoordinator.start();
 
 const stopClipboard = options.clipboard
   ? startClipboardSync({
-      clipboard: createWaylandClipboardAdapter(),
+      clipboard: createWaylandClipboardAdapter(new BunProcessRunner(), createImageOffer()),
       pool: relay.pool,
       pairingSecret,
       origin: config.deviceId,
@@ -177,11 +172,12 @@ const stopMdns = startMdnsAdvertisement({
   instanceName: relayName,
   hostName: hostname().replace(/[^a-zA-Z0-9-]/g, "-") || "vidyut-relay",
   port,
-  addresses: getLanIPv4Addresses(),
+  addresses: getLanIPv4Addresses,
+  onError: (error) => logger.error("mdns_failed", { error: error.message }),
 });
 
 const pairingCode = createPairingCode({
-  host: pairingHost,
+  host: getPairingHost(host),
   port,
   pairingSecret: pairingSecret.value,
   relayName,

@@ -14,8 +14,6 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,6 +36,7 @@ class ClipboardAutoSendPlugin :
     private lateinit var methodChannel: MethodChannel
     private lateinit var eventChannel: EventChannel
     private lateinit var context: Context
+    private var sink: EventChannel.EventSink? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -52,6 +51,9 @@ class ClipboardAutoSendPlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
+        onCancel(null)
+        // The service isolate can die without calling stop.
+        ClipboardAutoSendWatcher.stopFor(this)
     }
 
     override fun onMethodCall(
@@ -89,7 +91,7 @@ class ClipboardAutoSendPlugin :
                 }
             }
             "start" -> {
-                ClipboardAutoSendWatcher.start(context)
+                ClipboardAutoSendWatcher.start(context, this)
                 result.success(null)
             }
             "stop" -> {
@@ -103,12 +105,15 @@ class ClipboardAutoSendPlugin :
     // Only the service isolate listens (D2); the singleton fans events out to
     // whichever engine sinks are active.
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+        sink = events
         ClipboardAutoSendWatcher.addSink(events)
     }
 
+    // A cancelled sink ignores events rather than throwing, so the singleton
+    // cannot tell; without this it would hold every past engine.
     override fun onCancel(arguments: Any?) {
-        // The framework hands no sink to onCancel; the singleton drops sinks whose
-        // engine detached the next time it fans out. Nothing to do here.
+        sink?.let(ClipboardAutoSendWatcher::removeSink)
+        sink = null
     }
 }
 
@@ -126,8 +131,8 @@ class ClipboardAutoSendPlugin :
  * Legacy path (API < 29): background clipboard reads are permitted, so the
  * listener reads directly with no logcat/activity hack.
  *
- * [start] is idempotent; [stop] destroys the subprocess, joins the reader
- * thread, and unregisters the listener.
+ * [start] is idempotent; [stop] destroys the subprocess and unregisters the
+ * listener.
  */
 object ClipboardAutoSendWatcher {
     // Collapse denial bursts because one clipboard change can log several
@@ -145,8 +150,8 @@ object ClipboardAutoSendWatcher {
     private val sinks = CopyOnWriteArraySet<EventChannel.EventSink>()
 
     private var appContext: Context? = null
-    private var logcatProcess: Process? = null
-    private var readerThread: Thread? = null
+    private var owner: Any? = null
+    private var logcat: LineTail? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var lastLaunchAtMs = 0L
     private var activeManualRequestId: Long? = null
@@ -177,6 +182,16 @@ object ClipboardAutoSendWatcher {
 
     fun addSink(sink: EventChannel.EventSink) {
         sinks.add(sink)
+    }
+
+    fun removeSink(sink: EventChannel.EventSink) {
+        sinks.remove(sink)
+    }
+
+    /** Stops watching if [owner] was the last plugin instance to start it. */
+    @Synchronized
+    fun stopFor(owner: Any) {
+        if (this.owner === owner) stop()
     }
 
     fun hasReadLogsPermission(context: Context): Boolean {
@@ -337,8 +352,9 @@ object ClipboardAutoSendWatcher {
     }
 
     @Synchronized
-    fun start(context: Context) {
-        if (clipListener != null || logcatProcess != null) return // idempotent
+    fun start(context: Context, owner: Any) {
+        this.owner = owner
+        if (clipListener != null) return // idempotent
         val app = context.applicationContext
         appContext = app
 
@@ -380,6 +396,7 @@ object ClipboardAutoSendWatcher {
             mainHandler.post { manager?.removePrimaryClipChangedListener(l) }
         }
         clipListener = null
+        owner = null
 
         // A stopped watcher cannot receive the report that releases a manual
         // read, so drop the lock here rather than leaving the notification
@@ -387,17 +404,8 @@ object ClipboardAutoSendWatcher {
         mainHandler.removeCallbacks(manualLockExpiry)
         activeManualRequestId = null
 
-        logcatProcess?.destroy()
-        logcatProcess = null
-        readerThread?.let { thread ->
-            thread.interrupt()
-            try {
-                thread.join(1000)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
-        readerThread = null
+        logcat?.stop()
+        logcat = null
         emitLog("Clipboard auto-send watcher stopped.")
     }
 
@@ -412,41 +420,30 @@ object ClipboardAutoSendWatcher {
 
     private fun startLogcat(context: Context, filter: String) {
         val packageName = context.packageName
-        // -T <start> tails from now so stale denials never replay; *:S silences
-        // every other tag. Split the version-branched filter into its tokens.
-        val startTimestamp =
-            SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-        val command = ArrayList<String>().apply {
-            add("logcat")
-            add("-T")
-            add(startTimestamp)
-            addAll(filter.split(" "))
-            add("*:S")
-        }
-        val thread = Thread({
-            try {
-                val process = ProcessBuilder(command)
-                    .redirectErrorStream(true)
-                    .start()
-                synchronized(this) { logcatProcess = process }
-                BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                    while (!Thread.currentThread().isInterrupted) {
-                        val line = reader.readLine() ?: break
-                        // Our own package id in a ClipboardService denial line is
-                        // the "clipboard just changed" signal (D2). Never log the
-                        // line — it may name apps; only that a denial matched.
-                        if (line.contains(packageName)) onDenial(context)
-                    }
-                }
-            } catch (_: InterruptedException) {
-                // stop() asked us to exit.
-            } catch (e: Exception) {
-                emitLog("Clipboard auto-send logcat reader ended: ${e.message}")
-            }
-        }, "vidyut-clipboard-autosend-logcat")
-        thread.isDaemon = true
-        readerThread = thread
-        thread.start()
+        val tail = LineTail(
+            command = {
+                // -T <start> tails from now so stale denials never replay; *:S
+                // silences every other tag. Split the version-branched filter
+                // into its tokens.
+                val startTimestamp =
+                    SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+                listOf("logcat", "-T", startTimestamp) + filter.split(" ") + "*:S"
+            },
+            // Our own package id in a ClipboardService denial line is the
+            // "clipboard just changed" signal (D2). Never log the line — it may
+            // name apps; only that a denial matched.
+            onLine = { line -> if (line.contains(packageName)) onDenial(context) },
+            onLog = ::emitLog,
+            onGaveUp = ::logcatRefused,
+        )
+        logcat = tail
+        tail.start()
+    }
+
+    /** Forgets a watcher whose logcat is gone, so the next [start] is a real one. */
+    @Synchronized
+    private fun logcatRefused(tail: LineTail) {
+        if (logcat === tail) stop()
     }
 
     private fun onDenial(context: Context) {

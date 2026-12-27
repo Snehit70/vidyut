@@ -101,7 +101,9 @@ describe("laptop thumbnails", () => {
       "pdftoppm",
     ]);
     expect(calls[0]![1]).toEqual([
-      `${photo}[0]`, "-auto-orient", "-thumbnail", "256x256", "-strip", calls[0]![1].at(-1)!,
+      "-define", "jpeg:size=512x512",
+      `${photo}[0]`, "-auto-orient", "-thumbnail", "256x256", "-strip",
+      "-colorspace", "sRGB", "-quality", "85", calls[0]![1].at(-1)!,
     ]);
   });
 
@@ -158,6 +160,35 @@ describe("laptop thumbnails", () => {
     const thumb = await thumbnailer.thumbnail(photo, "large");
 
     expect(thumb?.data.equals(png)).toBe(true);
+  });
+
+  test("asks for a PNG when the file may be transparent", async () => {
+    const calls: Array<[string, string[]]> = [];
+    const thumbnailer = new LaptopThumbnailer({ cacheDir: cache, run: fakeTool(png, calls) });
+    const file = join(dir, "logo.png");
+    await writeFile(file, "p");
+
+    await thumbnailer.thumbnail(file, "small");
+
+    const args = calls[0]![1];
+    expect(args.at(-1)).toEndWith(".png");
+    expect(args).not.toContain("-define");
+  });
+
+  test("makes a picture once for requests that overlap", async () => {
+    const calls: Array<[string, string[]]> = [];
+    const run: RunTool = async (command, args) => {
+      await Bun.sleep(10);
+      await fakeTool(jpeg, calls)(command, args);
+    };
+    const thumbnailer = new LaptopThumbnailer({ cacheDir: cache, run });
+
+    const all = await Promise.all(
+      Array.from({ length: 4 }, () => thumbnailer.thumbnail(photo, "small")),
+    );
+
+    expect(all.every((thumb) => thumb?.data.equals(jpeg))).toBe(true);
+    expect(calls).toHaveLength(1);
   });
 
   test("runs at most two tools at once", async () => {

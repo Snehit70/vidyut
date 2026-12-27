@@ -33,6 +33,20 @@ void main() {
     expect((await first.load()).map((item) => item.transferId), hasLength(2));
   });
 
+  test('loads one batch and ignores a corrupt one', () async {
+    final storage = MemoryTransferHistoryStorage();
+    final repository = TransferHistoryRepository(storage);
+    await repository.upsert(batch('a'));
+    await repository.upsert(batch('b'));
+    await storage.writeBatch('broken', '{');
+
+    final found = await repository.loadBatch(batch('b').transferId);
+
+    expect(found?.toJson(), batch('b').toJson());
+    expect(await repository.loadBatch('missing'), isNull);
+    expect(await repository.loadBatch('broken'), isNull);
+  });
+
   test('persists unlimited transfer metadata without file contents', () async {
     final storage = MemoryTransferHistoryStorage();
     final repository = TransferHistoryRepository(storage);

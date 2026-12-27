@@ -31,10 +31,13 @@ This mirror is view-only, with no touch or keyboard input and no audio.
   A record is at most 4 MiB.
 - **Phone.** The `screen_mirror` plugin runs a `mediaProjection` foreground
   service with a Stop action in its notification. MediaProjection draws into
-  a `video/avc` encoder surface at 30 fps with a keyframe every 2 seconds.
+  a `video/avc` encoder surface with a keyframe every 2 seconds. It sends up to
+  30 frames a second. **Settings → Mirror frame rate** raises that to 60 or
+  120, within what the encoder takes. Android 9 and older cannot cap the rate,
+  so a fast screen may send more.
   The long side is capped at 1920 pixels and shrunk until the encoder takes
-  it. The codec config rides on every keyframe. Frames wait in a six-frame
-  queue. When it is full, the phone drops frames up to the next keyframe and
+  it. The codec config rides on every keyframe. Frames wait in a queue
+  that holds a fifth of a second. When it is full, the phone drops frames up to the next keyframe and
   asks the encoder for one, so the laptop never falls behind the screen.
 - **Laptop.** The relay pipes the opened stream into `mpv` with the
   low-latency profile and no cache, or `ffplay` when mpv is missing. The

@@ -49,16 +49,42 @@ class ReceivedImageRepository {
     String mime, {
     required String? id,
   }) async {
+    final image = await stage(bytes, mime, id: id);
+    await commit(image);
+    return image;
+  }
+
+  /// Writes the file and nothing else, which is all a clipboard write needs.
+  /// [commit] makes it durable and records it.
+  Future<ReceivedImage> stage(
+    List<int> bytes,
+    String mime, {
+    required String? id,
+  }) async {
     final directory = await _directoryProvider();
     await directory.create(recursive: true);
     final file = File(
       '${directory.path}/${id == null ? 'latest' : _storageId(id)}.${_extensionFor(mime)}',
     );
-    await file.writeAsBytes(bytes, flush: true);
-    await _prune(directory, keep: id == null ? {file.path} : null);
-    await _storage.write(_latestImagePathKey, file.path);
-    await _storage.write(_latestImageMimeKey, mime);
+    await file.writeAsBytes(bytes);
     return ReceivedImage(path: file.path, mime: mime);
+  }
+
+  /// Syncs a staged [image] to disk, prunes old files and, unless a newer copy
+  /// has replaced it ([latest] false), makes it the latest image.
+  Future<void> commit(ReceivedImage image, {bool latest = true}) async {
+    final file = File(image.path);
+    // fsync covers the whole file, whichever descriptor wrote it.
+    final handle = await file.open(mode: FileMode.append);
+    try {
+      await handle.flush();
+    } finally {
+      await handle.close();
+    }
+    await _prune(file.parent, keep: {file.path});
+    if (!latest) return;
+    await _storage.write(_latestImagePathKey, image.path);
+    await _storage.write(_latestImageMimeKey, image.mime);
   }
 
   Future<ReceivedImage?> loadById(String id) async {
@@ -102,16 +128,21 @@ class ReceivedImageRepository {
     _ => 'image/*',
   };
 
-  Future<void> _prune(Directory directory, {Set<String>? keep}) async {
+  Future<void> _prune(Directory directory, {required Set<String> keep}) async {
     final files = directory.listSync().whereType<File>().toList()
       ..sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
-    final retained = <String>{...(keep ?? const <String>{})};
+    final retained = <String>{...keep};
     final payloadFiles = files.where(
       (file) => !file.path.split('/').last.startsWith('latest.'),
     );
     retained.addAll(payloadFiles.take(30).map((file) => file.path));
     for (final file in files) {
-      if (!retained.contains(file.path)) await file.delete();
+      if (retained.contains(file.path)) continue;
+      try {
+        await file.delete();
+      } on PathNotFoundException {
+        // Another image received at the same time pruned it first.
+      }
     }
   }
 

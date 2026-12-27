@@ -22,23 +22,35 @@ class ApkDownloadFailed extends ApkDownloadResult {
 }
 
 class ApkInstaller {
-  ApkInstaller({this.timeout = const Duration(minutes: 2)});
+  ApkInstaller({
+    this.timeout = const Duration(minutes: 2),
+    this.temporaryDirectory = getTemporaryDirectory,
+  });
 
   static const _channel = MethodChannel('vidyut/updater');
   final Duration timeout;
+  final Future<Directory> Function() temporaryDirectory;
 
   Future<ApkDownloadResult> download(
     UpdateAvailable release, {
     required void Function(double progress) onProgress,
   }) async {
-    final directory = Directory(
-      '${(await getTemporaryDirectory()).path}/vidyut_updates',
-    );
-    await directory.create(recursive: true);
-    await for (final entry in directory.list()) {
-      if (entry is File) await entry.delete();
+    final File apk;
+    try {
+      final directory = Directory(
+        '${(await temporaryDirectory()).path}/vidyut_updates',
+      );
+      await directory.create(recursive: true);
+      await for (final entry in directory.list()) {
+        if (entry is File) await entry.delete();
+      }
+      apk = File('${directory.path}/${release.assetName}');
+    } on Object {
+      return const ApkDownloadFailed(
+        'Could not make room for the update. Free up storage and try again.',
+      );
     }
-    final apk = File('${directory.path}/${release.assetName}');
+    IOSink? openSink;
     final client = HttpClient();
     try {
       final expected = await _downloadText(client, release.sha256Url);
@@ -56,7 +68,7 @@ class ApkInstaller {
       }
       final total = response.contentLength;
       var received = 0;
-      final fileSink = apk.openWrite();
+      final fileSink = openSink = apk.openWrite();
       final hashSink = Sha256().toSync().newHashSink();
       await for (final chunk in response.timeout(timeout)) {
         fileSink.add(chunk);
@@ -65,6 +77,7 @@ class ApkInstaller {
         if (total > 0) onProgress((received / total).clamp(0, 1));
       }
       await fileSink.close();
+      openSink = null;
       hashSink.close();
       final digest = await hashSink.hash();
       final actual = digest.bytes
@@ -79,6 +92,11 @@ class ApkInstaller {
       onProgress(1);
       return ApkReady(apk.path);
     } on Object {
+      try {
+        await openSink?.close();
+      } on Object {
+        // Closing repeats the write error that brought us here.
+      }
       if (await apk.exists()) await apk.delete();
       return const ApkDownloadFailed(
         'Download interrupted. Check your connection and try again.',

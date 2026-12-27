@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connectDevice } from "../src/relay/client";
@@ -291,6 +291,94 @@ describe("relay loopback control plane", () => {
     const remote = await fetchPath(handle, lanClientHost(), "/control/v1/transfers");
     expect(remote.status).toBe(404);
     expect(await remote.text()).not.toContain(secret);
+  });
+
+  test("GET /control/v1/transfers answers 304 until the history changes", async () => {
+    let snapshot = { v: 1, batches: [{ transferId: "a" }] };
+    const handle = await startRelay({ transferSnapshot: () => snapshot });
+    const first = await fetchPath(handle, "127.0.0.1", "/control/v1/transfers");
+    const etag = first.headers.get("etag") ?? "";
+    expect(etag).not.toBe("");
+    const again = () =>
+      fetchPath(handle, "127.0.0.1", "/control/v1/transfers", {
+        headers: { "if-none-match": etag },
+      });
+    const same = await again();
+    expect(same.status).toBe(304);
+    expect(await same.text()).toBe("");
+
+    snapshot = { v: 1, batches: [{ transferId: "a" }, { transferId: "b" }] };
+    const changed = await again();
+    expect(changed.status).toBe(200);
+    await expect(changed.json()).resolves.toEqual(snapshot);
+  });
+
+  test("GET /control/v1/state?seen= is held until the state moves", async () => {
+    const handle = await startRelay();
+    const read = async (seen: string) =>
+      (await (await fetchPath(handle, "127.0.0.1", `/control/v1/state?seen=${seen}`)).json()) as {
+        stateKey: string;
+        authenticatedDeviceCount: number;
+      };
+    // A key that is already out of date is answered at once.
+    const { stateKey } = await read("stale");
+
+    let answered = false;
+    const held = read(stateKey).then((state) => {
+      answered = true;
+      return state;
+    });
+    await Bun.sleep(100);
+    expect(answered).toBe(false);
+
+    const phone = await connectDevice({
+      url: handle.url.replace("0.0.0.0", "127.0.0.1"),
+      pairingSecret: secret,
+      deviceId: "phone",
+    });
+    const connected = await held;
+    expect(connected.authenticatedDeviceCount).toBe(1);
+
+    const next = read(connected.stateKey);
+    phone.close();
+    expect((await next).authenticatedDeviceCount).toBe(0);
+  });
+
+  test("the pairing address follows the laptop to another network", async () => {
+    let host = "192.168.1.5";
+    const handle = await startRelay({ pairingHost: () => host });
+    const read = async () =>
+      (await (await fetchPath(handle, "127.0.0.1", "/control/v1/state")).json()) as { host: string; manual: string };
+    expect((await read()).host).toBe("192.168.1.5");
+    host = "10.0.0.7";
+    expect((await read()).manual).toContain("host=10.0.0.7 ");
+  });
+
+  test("the setup firewall row asks about the port this relay listens on", async () => {
+    const bin = await mkdtemp(join(tmpdir(), "vidyut-firewall-"));
+    const command = join(bin, "firewall-cmd");
+    await writeFile(command, '#!/bin/sh\n[ "$1" = "--state" ] && echo running && exit 0\nexit 1\n');
+    await chmod(command, 0o755);
+    // Bun.which keeps the PATH the process started with.
+    const which = Bun.which;
+    Object.assign(Bun, { which: (name: string) => (name === "firewall-cmd" ? command : null) });
+    try {
+      const handle = await startRelay();
+      const response = await fetchPath(handle, "127.0.0.1", "/control/v1/setup");
+      const { rows } = (await response.json()) as { rows: Array<{ id: string; detail: string }> };
+      expect(rows.find((row) => row.id === "firewall")?.detail).toContain(`${new URL(handle.url).port}/tcp`);
+    } finally {
+      Object.assign(Bun, { which });
+      await rm(bin, { recursive: true, force: true });
+    }
+  });
+
+  test("a rebound Host header gets only the liveness word from /health", async () => {
+    const handle = await startRelay();
+    const response = await fetchPath(handle, "127.0.0.1", "/health", {
+      headers: { host: "attacker.example" },
+    });
+    expect(await response.json()).toEqual({ status: "ok" });
   });
 
   test("POST /control/v1/transfers/enqueue uses the laptop enqueue path on loopback only", async () => {

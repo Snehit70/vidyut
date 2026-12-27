@@ -28,14 +28,40 @@ class ImageProbe {
       if (length <= 0) return const ImageProbe();
       final raf = file.openSync();
       try {
-        final toRead = math.min(length, 512 * 1024);
-        return ImageProbe.fromBytes(raf.readSync(toRead));
+        // The size sits in the first few KB unless a JPEG carries a large
+        // embedded preview, and this read blocks the caller.
+        final head = raf.readSync(math.min(length, 32 * 1024));
+        final probe = ImageProbe.fromBytes(head);
+        if (probe.width != null || length <= head.length) return probe;
+        raf.setPositionSync(0);
+        return ImageProbe.fromBytes(raf.readSync(math.min(length, 512 * 1024)));
       } finally {
         raf.closeSync();
       }
     } on Object {
       return const ImageProbe();
     }
+  }
+
+  /// Whether a PNG or JPEG runs to its end marker. A file that is still being
+  /// written, or still empty, stops short of it. False for other formats, which
+  /// cannot be told apart from an unfinished file.
+  static bool isComplete(List<int> bytes) {
+    if (_isPng(bytes)) return _endsWith(bytes, _pngEnd);
+    if (_isJpeg(bytes)) return _endsWith(bytes, const [0xFF, 0xD9]);
+    return false;
+  }
+
+  /// The type and checksum of the empty IEND chunk.
+  static const _pngEnd = [0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82];
+
+  static bool _endsWith(List<int> bytes, List<int> end) {
+    final start = bytes.length - end.length;
+    if (start < 0) return false;
+    for (var i = 0; i < end.length; i++) {
+      if (bytes[start + i] != end[i]) return false;
+    }
+    return true;
   }
 
   static bool _isPng(List<int> bytes) {

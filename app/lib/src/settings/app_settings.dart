@@ -31,7 +31,11 @@ class AppSettings {
     this.fileTransferAlerts = true,
     this.allowMeteredFileTransfers = true,
     this.maxTransferFileBytes = 1024 * 1024 * 1024,
+    this.mirrorFrameRate = 30,
   });
+
+  /// The rates offered for [mirrorFrameRate].
+  static const mirrorFrameRates = [30, 60, 120];
 
   final AppThemeMode themeMode;
   final bool showReceiveNotifications;
@@ -63,6 +67,10 @@ class AppSettings {
   final bool allowMeteredFileTransfers;
   final int maxTransferFileBytes;
 
+  /// The most frames a second the screen mirror sends (ADR 0030). A change
+  /// applies from the next mirror.
+  final int mirrorFrameRate;
+
   AppSettings copyWith({
     AppThemeMode? themeMode,
     bool? showReceiveNotifications,
@@ -75,6 +83,7 @@ class AppSettings {
     bool? fileTransferAlerts,
     bool? allowMeteredFileTransfers,
     int? maxTransferFileBytes,
+    int? mirrorFrameRate,
   }) {
     return AppSettings(
       themeMode: themeMode ?? this.themeMode,
@@ -93,6 +102,7 @@ class AppSettings {
       allowMeteredFileTransfers:
           allowMeteredFileTransfers ?? this.allowMeteredFileTransfers,
       maxTransferFileBytes: maxTransferFileBytes ?? this.maxTransferFileBytes,
+      mirrorFrameRate: mirrorFrameRate ?? this.mirrorFrameRate,
     );
   }
 
@@ -110,7 +120,8 @@ class AppSettings {
         other.receiveFiles == receiveFiles &&
         other.fileTransferAlerts == fileTransferAlerts &&
         other.allowMeteredFileTransfers == allowMeteredFileTransfers &&
-        other.maxTransferFileBytes == maxTransferFileBytes;
+        other.maxTransferFileBytes == maxTransferFileBytes &&
+        other.mirrorFrameRate == mirrorFrameRate;
   }
 
   @override
@@ -126,5 +137,6 @@ class AppSettings {
     fileTransferAlerts,
     allowMeteredFileTransfers,
     maxTransferFileBytes,
+    mirrorFrameRate,
   );
 }

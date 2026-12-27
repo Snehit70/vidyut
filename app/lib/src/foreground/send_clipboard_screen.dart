@@ -144,6 +144,24 @@ class _SendClipboardScreenState extends State<SendClipboardScreen> {
   }
 
   Future<void> _sendClipboard() async {
+    try {
+      await _readAndSend();
+    } on Object catch (error) {
+      widget.debugLog?.add(
+        'send',
+        'Clipboard send failed: $error',
+        isError: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _working = false;
+        _sent = false;
+        _message = 'Could not send the clipboard.';
+      });
+    }
+  }
+
+  Future<void> _readAndSend() async {
     // Android 10+ only allows clipboard reads once this window has input
     // focus, which lands a few frames after a cold launch from the
     // notification button — so an early empty read may just mean "not
@@ -176,7 +194,19 @@ class _SendClipboardScreenState extends State<SendClipboardScreen> {
           : result.message,
       isError: !result.published,
     );
-    if (result.published) {
+    if (result.published) await _recordSent(text);
+    if (!mounted) return;
+    setState(() {
+      _working = false;
+      _sent = result.published;
+      _message = result.published
+          ? 'Clipboard sent to laptop.'
+          : result.message;
+    });
+  }
+
+  Future<void> _recordSent(String text) async {
+    try {
       await widget.lastActivityRepository?.record(
         LastActivity(
           direction: ActivityDirection.sent,
@@ -186,14 +216,14 @@ class _SendClipboardScreenState extends State<SendClipboardScreen> {
           excerpt: text,
         ),
       );
+    } on Object catch (error) {
+      // The text is on the laptop already; asking for a retry would send it
+      // twice.
+      widget.debugLog?.add(
+        'send',
+        'Could not record the sent text: $error',
+        isError: true,
+      );
     }
-    if (!mounted) return;
-    setState(() {
-      _working = false;
-      _sent = result.published;
-      _message = result.published
-          ? 'Clipboard sent to laptop.'
-          : result.message;
-    });
   }
 }

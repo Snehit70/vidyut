@@ -123,6 +123,123 @@ void main() {
     expect(harness.logs.join('\n'), contains('attempts=3'));
   });
 
+  test('waits for a screenshot that is still being written', () async {
+    final whole = Uint8List.fromList([
+      0xFF,
+      0xD8,
+      ...List.filled(60, 7),
+      0xFF,
+      0xD9,
+    ]);
+    var calls = 0;
+    var sent = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return calls == 1 ? Uint8List.sublistView(whole, 0, 30) : whole;
+      },
+      persistPreview: ({required id, required bytes, required mime}) async {
+        sent = bytes.length;
+        return null;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    expect(calls, 2);
+    expect(sent, whole.length);
+  });
+
+  test('keeps waiting while a slow save is still growing', () async {
+    final whole = Uint8List.fromList([
+      0xFF,
+      0xD8,
+      ...List.filled(60, 7),
+      0xFF,
+      0xD9,
+    ]);
+    var calls = 0;
+    var sent = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return calls < 6 ? Uint8List.sublistView(whole, 0, calls * 10) : whole;
+      },
+      persistPreview: ({required id, required bytes, required mime}) async {
+        sent = bytes.length;
+        return null;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    expect(calls, 6);
+    expect(sent, whole.length);
+  });
+
+  test('skips a screenshot that never finishes being written', () async {
+    var calls = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return Uint8List.fromList([0xFF, 0xD8, ...List.filled(calls, 7)]);
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 5, detectedAt: 100));
+    await _waitUntil(
+      () => harness.logs.contains('screenshot_skipped id=5 reason=read_failed'),
+    );
+
+    expect(calls, 30);
+    expect(harness.published, isEmpty);
+  });
+
+  test('sends a screenshot with extra data after the picture', () async {
+    final extra = Uint8List.fromList([0xFF, 0xD8, 7, 0xFF, 0xD9, 1, 2, 3]);
+    var calls = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return extra;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    // Four more reads to see that it stopped growing, and no further.
+    expect(calls, 5);
+  });
+
+  test('never sends a screenshot that is still empty', () async {
+    var calls = 0;
+    var sent = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return calls < 10 ? Uint8List(0) : _bytes();
+      },
+      persistPreview: ({required id, required bytes, required mime}) async {
+        sent = bytes.length;
+        return null;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    expect(calls, 10);
+    expect(sent, _bytes().length);
+  });
+
   test('skips with read_failed after three failed attempts', () async {
     final harness = _Harness(
       readImage: (id) async => throw PlatformException(code: 'io-error'),
@@ -269,6 +386,94 @@ void main() {
     expect(harness.published, isEmpty);
   });
 
+  test('clearPending also drops a screenshot still being read', () async {
+    final gate = Completer<Uint8List>();
+    final harness = _Harness(readImage: (_) => gate.future);
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 14, detectedAt: 100));
+    await _drain();
+    harness.controller.clearPending();
+    gate.complete(_bytes());
+    await _waitUntil(
+      () => harness.logs.contains('screenshot_skipped id=14 reason=cancelled'),
+    );
+
+    expect(harness.published, isEmpty);
+    expect(harness.activities, isEmpty);
+  });
+
+  test('a read that never replies does not block the next one', () async {
+    // The bound below must not have to cover a first key derivation.
+    await PayloadCrypto().warm(_Harness.pairing.secret);
+    final harness = _Harness(
+      readImage: (id) =>
+          id == 1 ? Completer<Uint8List>().future : Future.value(_bytes()),
+      stepTimeout: const Duration(seconds: 3),
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 1, detectedAt: 100));
+    harness.controller.handleEvent(_event(id: 2, detectedAt: 200));
+    await _waitUntil(() => harness.published.length == 1);
+
+    expect(harness.published.single['ts'], 200);
+    expect(
+      harness.logs,
+      contains('screenshot_skipped id=1 reason=read_failed'),
+    );
+  });
+
+  test('sends without waiting for the preview file', () async {
+    final preview = Completer<String?>();
+    final harness = _Harness(
+      persistPreview: ({required id, required bytes, required mime}) =>
+          preview.future,
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 16, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+    harness.transport.receive({'v': 1, 'kind': 'ack', 'ts': 100});
+    await _drain();
+    expect(harness.activities, isEmpty);
+
+    preview.complete('/previews/16.png');
+    await _waitUntil(() => harness.activities.isNotEmpty);
+    expect(harness.activities.single.previewPath, '/previews/16.png');
+  });
+
+  test('pairing with another laptop drops the held frame', () async {
+    final harness = _Harness();
+    harness.attach();
+    harness.controller.handleEvent(_event(id: 14, detectedAt: 100));
+    await _waitUntil(
+      () => harness.logs.any((l) => l.startsWith('screenshot_held ')),
+    );
+
+    // Sealed for the first laptop, so the second could never open it.
+    final transport = _RecordingTransport(harness.published);
+    final connection = RelayConnection(
+      pairing: const PairingCode(
+        host: '192.168.1.11',
+        port: 17321,
+        secret: 'another-laptop',
+      ),
+      deviceId: 'phone',
+      transport: transport,
+    );
+    harness.controller.attachSession(
+      connection,
+      pairingSecret: 'another-laptop',
+    );
+    unawaited(connection.start());
+    transport.receive({'v': 1, 'kind': 'auth_ok'});
+    await _drain();
+
+    expect(harness.published, isEmpty);
+    expect(harness.logs, contains(startsWith('Pairing changed;')));
+  });
+
   test('drops events arriving before any session attached a secret', () async {
     final harness = _Harness();
 
@@ -325,8 +530,9 @@ Future<void> _waitUntil(
   }
 }
 
+/// A whole JPEG as far as its first and last bytes go.
 Uint8List _bytes({int length = 64}) =>
-    Uint8List.fromList(List.filled(length, 7));
+    Uint8List.fromList([0xFF, 0xD8, ...List.filled(length - 4, 7), 0xFF, 0xD9]);
 
 ScreenshotEvent _event({
   required int id,
@@ -348,6 +554,7 @@ class _Harness {
   _Harness({
     ScreenshotImageReader? readImage,
     ScreenshotPreviewPersister? persistPreview,
+    Duration stepTimeout = const Duration(minutes: 1),
   }) {
     controller = ScreenshotPushController(
       readImage: readImage ?? (id) async => _bytes(),
@@ -357,8 +564,10 @@ class _Harness {
       },
       onActivity: activities.add,
       persistPreview: persistPreview,
+      stepTimeout: stepTimeout,
       // Fast retries keep the read_failed test quick.
       readRetryDelay: const Duration(milliseconds: 5),
+      unfinishedReadDelay: const Duration(milliseconds: 1),
     );
   }
 

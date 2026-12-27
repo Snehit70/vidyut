@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { loadOrCreateRelayConfig } from "../src/relay/config";
+import { loadOrCreateRelayConfig, RelayConfigFile } from "../src/relay/config";
 
 describe("relay config", () => {
   test("creates a persistent pairing secret on first run", async () => {
@@ -17,6 +17,46 @@ describe("relay config", () => {
     expect(first.maxTransferFileBytes).toBe(1024 * 1024 * 1024);
     expect(first.transferDestination).toEndWith("/Downloads/Vidyut");
 
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("overlapping changes all reach the disk, through a symlink", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-config-update-"));
+    const real = join(dir, "dotfiles.json");
+    const path = join(dir, "relay.json");
+    const config = await loadOrCreateRelayConfig(real);
+    await symlink(real, path);
+    const file = new RelayConfigFile(path, config);
+
+    await Promise.all([
+      file.update({ sharedFolders: ["/a"] }),
+      file.update({ pairingSecret: "rotated" }),
+      file.update({ sharedFolders: ["/b"] }),
+    ]);
+
+    const saved = JSON.parse(await readFile(real, "utf8"));
+    expect(saved).toMatchObject({ pairingSecret: "rotated", sharedFolders: ["/b"] });
+    expect(config).toEqual(saved);
+    expect((await lstat(path)).isSymbolicLink()).toBe(true);
+    expect((await readdir(dir)).sort()).toEqual(["dotfiles.json", "relay.json"]);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("a change that cannot be written does not take effect", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-config-readonly-"));
+    const path = join(dir, "relay.json");
+    const config = await loadOrCreateRelayConfig(path);
+    const before = config.pairingSecret;
+    const file = new RelayConfigFile(path, config);
+    await chmod(dir, 0o500);
+    try {
+      await expect(file.update({ pairingSecret: "lost" })).rejects.toThrow();
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    expect(config.pairingSecret).toBe(before);
+    await file.update({ sharedFolders: [] });
+    expect((await loadOrCreateRelayConfig(path)).pairingSecret).toBe(before);
     await rm(dir, { recursive: true, force: true });
   });
 

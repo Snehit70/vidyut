@@ -55,15 +55,18 @@ class PairingRepository {
   final PairingStorage _storage;
 
   Future<PairingCode?> load() async {
-    final host = await _storage.read(_hostKey);
-    final port = await _storage.read(_portKey);
-    final secret = await _storage.read(_secretKey);
+    final [host, port, secret, relayVerified] = await Future.wait([
+      _storage.read(_hostKey),
+      _storage.read(_portKey),
+      _storage.read(_secretKey),
+      _storage.read(_relayVerifiedKey),
+    ]);
     if (host == null || port == null || secret == null) return null;
     return PairingCode.parseManual(
       host: host,
       port: port,
       secret: secret,
-      relayVerified: await _storage.read(_relayVerifiedKey) == 'true',
+      relayVerified: relayVerified == 'true',
     );
   }
 

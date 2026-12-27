@@ -75,7 +75,8 @@ const defaultSyncStallTimeout = Duration(seconds: 45);
 
 /// Cadence of the service-isolate watchdog — the last-resort recovery lever
 /// for when every event-driven path (backoff timer, screen-on trigger, sync
-/// command) has been lost to a freeze (#35).
+/// command) has been lost to a freeze (#35). It only runs while there is
+/// something to recover: not while connected, and not while unpaired.
 const defaultWatchdogInterval = Duration(minutes: 1);
 
 /// Owns the relay connection inside the foreground service isolate.
@@ -218,6 +219,10 @@ class ServiceRelayController {
   bool _syncing = false;
   bool _resyncRequested = false;
   DateTime? _syncStartedAt;
+
+  /// When the current connection attempt started, for telling one still
+  /// waiting on the laptop from one whose outcome was lost.
+  DateTime? _connectStartedAt;
   int _syncGeneration = 0;
 
   /// The last sync pass found no stored pairing. Unpaired-offline is a
@@ -225,7 +230,14 @@ class ServiceRelayController {
   /// save), so the watchdog must not churn syncs — and flood the debug log —
   /// against it.
   bool _unpaired = false;
-  ({String origin, int ts})? _lastHandledFrame;
+
+  /// Nonce of the newest laptop frame taken in. It outlives each connection:
+  /// it drops the relay's re-send after a reconnect, and it tells a slow
+  /// receive that a newer copy has arrived.
+  String? _lastHandledNonce;
+
+  /// What the notification last showed, or was asked to.
+  (String, String)? _notification;
 
   /// The exact text last written to the clipboard on behalf of a received
   /// payload (D4). An auto-read equal to it is dropped before publish, then the
@@ -246,10 +258,12 @@ class ServiceRelayController {
     _manualReadSubscription ??= clipboardAutoSendWatcher?.manualResults.listen(
       (result) => unawaited(_onManualClipboardResult(result)),
     );
-    // Armed before the first sync pass so even a wedged initial pass gets
-    // abandoned and retried.
-    _watchdogTimer ??= Timer.periodic(watchdogInterval, (_) => _watchdogTick());
     return _sync();
+  }
+
+  void _armWatchdog() {
+    if (_stopped) return;
+    _watchdogTimer ??= Timer.periodic(watchdogInterval, (_) => _watchdogTick());
   }
 
   /// Screen-on trigger (keepalive spec D5): reconnect immediately if not
@@ -285,10 +299,24 @@ class ServiceRelayController {
       unawaited(_sync());
       return;
     }
-    if (_lastStatus != ConnectionStatus.connected &&
-        !_unpaired &&
-        !_syncing &&
-        _reconnectTimer == null) {
+    if (_syncing) return;
+    if (_lastStatus == ConnectionStatus.connected || _unpaired) {
+      // Nothing to recover. The next sync pass or lost connection arms it
+      // again, so an idle connected phone is not woken every minute.
+      _watchdogTimer?.cancel();
+      _watchdogTimer = null;
+      return;
+    }
+    // An attempt still inside its connect timeout is not lost. Restarting it
+    // would also reset the backoff, so an absent laptop was retried at 2s
+    // over and over instead of every 32s.
+    final connectStartedAt = _connectStartedAt;
+    if (_lastStatus == ConnectionStatus.searching &&
+        connectStartedAt != null &&
+        DateTime.now().difference(connectStartedAt) <= syncStallTimeout) {
+      return;
+    }
+    if (_reconnectTimer == null) {
       // Disconnected with nothing scheduled to fix it: every event-driven
       // recovery path has been lost (e.g. a socket-death event dropped
       // during a freeze).
@@ -373,6 +401,10 @@ class ServiceRelayController {
       }
     }
     if (_clipboardPaused == wasPaused) return;
+    if (_clipboardPaused) {
+      // A screenshot held for the next connect must not go out mid-pause.
+      pushController?.clearPending(reason: 'Clipboard sync paused');
+    }
     _log(
       _clipboardPaused ? 'Clipboard sync paused.' : 'Clipboard sync resumed.',
     );
@@ -560,6 +592,8 @@ class ServiceRelayController {
   }
 
   Future<void> _sync() async {
+    if (_stopped) return;
+    _armWatchdog();
     if (_syncing) {
       // A pass is already in flight; run another when it finishes so a
       // just-changed setting or pairing is never missed.
@@ -571,9 +605,17 @@ class ServiceRelayController {
     final generation = ++_syncGeneration;
     try {
       await _syncOnce(generation);
-    } on TimeoutException catch (error) {
-      if (generation != _syncGeneration) return;
-      _log('Sync step timed out (${error.message}); retrying.', isError: true);
+    } on Object catch (error) {
+      if (_retired(generation)) return;
+      _log(
+        error is TimeoutException
+            ? 'Sync step timed out (${error.message}); retrying.'
+            : 'Sync failed: $error; retrying.',
+        isError: true,
+      );
+      // The pass already closed the previous connection. Left at "connected",
+      // the status would keep every recovery path from acting.
+      unawaited(_publishStatus(ConnectionStatus.offline));
       _scheduleReconnect();
     } finally {
       // An abandoned pass (generation retired by the watchdog) must not
@@ -588,6 +630,10 @@ class ServiceRelayController {
       }
     }
   }
+
+  /// Whether a sync pass has lost its right to act: the service stopped, or
+  /// the watchdog gave its place to a newer pass.
+  bool _retired(int generation) => _stopped || generation != _syncGeneration;
 
   /// Bounds a preparatory await in [_syncOnce]; see [syncStepTimeout].
   Future<T> _bounded<T>(Future<T> step, String label) {
@@ -606,11 +652,20 @@ class ServiceRelayController {
   /// process. A timed-out notification is cosmetic, so the timeout is logged
   /// and swallowed rather than thrown, which also keeps it from escaping into
   /// the unawaited manual-result listener.
+  ///
+  /// Text already showing is left alone: every update is two platform calls
+  /// and a re-post by the system.
   Future<void> _notify(String title, String text, String label) async {
+    if (_notification == (title, text)) return;
+    _notification = (title, text);
     try {
       await _bounded(updateNotification(title, text), label);
     } on TimeoutException {
+      _notification = null;
       _log('Notification update timed out: $label', isError: true);
+    } on Object catch (error) {
+      _notification = null;
+      _log('Notification update failed: $label: $error', isError: true);
     }
   }
 
@@ -620,16 +675,20 @@ class ServiceRelayController {
     // connection (§6: always-on while the service runs), so reconcile it before
     // the pairing check — it must keep watching even while unpaired/offline.
     final settings = await _bounded(loadSettings(), 'load settings');
-    if (generation != _syncGeneration) return;
+    if (_retired(generation)) return;
     await _reloadClipboardPause();
+    if (_retired(generation)) return;
     await _bounded(_reconcileScreenshotWatcher(settings), 'screenshot watcher');
+    if (_retired(generation)) return;
     await _bounded(
       _reconcileClipboardAutoSendWatcher(settings),
       'auto-send watcher',
     );
+    if (_retired(generation)) return;
     await _bounded(_reconcileVerificationCodes(settings), 'verification codes');
+    if (_retired(generation)) return;
     final pairing = await _bounded(loadPairing(), 'load pairing');
-    if (generation != _syncGeneration) return;
+    if (_retired(generation)) return;
     _unpaired = pairing == null;
     _pairingName = pairing?.name;
     if (_unpaired) _lastRelayName = null;
@@ -648,7 +707,11 @@ class ServiceRelayController {
     // Attach before start() so the pipeline sees this session's `connected`
     // transition and republishes any frame held while offline.
     pushController?.attachSession(connection, pairingSecret: pairing.secret);
+    ConnectionStatus? seen;
     _statusSubscription = connection.status.listen((status) {
+      // A failed connect reports offline twice: the error, then the close.
+      if (status == seen) return;
+      seen = status;
       if (status == ConnectionStatus.connected) {
         _reconnectAttempt = 0;
         if (connection.relayVerified && !pairing.relayVerified) {
@@ -691,11 +754,13 @@ class ServiceRelayController {
       frames: connection.payloads.where(_shouldHandleFrame),
       pairingSecret: pairing.secret,
       receiver: receiverFactory(settings),
+      isSuperseded: (frame) => frame.nonce != _lastHandledNonce,
       onResult: (frame, result) =>
           unawaited(_handleReceiveResult(frame, result)),
     )..start();
     _transferReceiver = transferReceiverFactory?.call(settings);
     _transferReceiver?.start(connection, pairing);
+    _connectStartedAt = DateTime.now();
     await connection.start();
   }
 
@@ -748,15 +813,12 @@ class ServiceRelayController {
   }
 
   /// Drops the phone's own frames and the pool re-send that follows every
-  /// reconnect: the relay pushes its current payload after each auth, so a
-  /// frame with the same origin and timestamp has already been handled.
+  /// reconnect: the relay pushes its current payload, unchanged, after each
+  /// auth, so a frame with the same nonce has already been handled.
   bool _shouldHandleFrame(PayloadFrame frame) {
     if (frame.origin == deviceId) return false;
-    final last = _lastHandledFrame;
-    if (last != null && last.origin == frame.origin && last.ts == frame.ts) {
-      return false;
-    }
-    _lastHandledFrame = (origin: frame.origin, ts: frame.ts);
+    if (frame.nonce == _lastHandledNonce) return false;
+    _lastHandledNonce = frame.nonce;
     // Recorded as handled first, so the pool re-send after a reconnect does
     // not bring a copy made during the pause back once it lifts.
     if (_clipboardPaused) {
@@ -1052,7 +1114,10 @@ class ServiceRelayController {
   }
 
   void _scheduleReconnect() {
-    if (_stopped || _reconnectTimer != null) return;
+    if (_stopped) return;
+    // Off while connected, and a freeze can drop the timer below.
+    _armWatchdog();
+    if (_reconnectTimer != null) return;
     final delay = reconnectBackoff.isEmpty
         ? Duration.zero
         : reconnectBackoff[_reconnectAttempt.clamp(
@@ -1075,20 +1140,36 @@ class ServiceRelayController {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     pushController?.detachSession();
-    await _statusSubscription?.cancel();
+    // Taken before the first await: a teardown that outlives its time limit
+    // finishes in the background, when these fields may already belong to the
+    // next session.
+    final subscriptions = <StreamSubscription<Object?>?>[
+      _statusSubscription,
+      _eventSubscription,
+      _healthSubscription,
+      _telemetrySubscription,
+    ];
+    final receiveController = _receiveController;
+    final transferReceiver = _transferReceiver;
+    final connection = _connection;
     _statusSubscription = null;
-    await _eventSubscription?.cancel();
     _eventSubscription = null;
-    await _healthSubscription?.cancel();
     _healthSubscription = null;
-    await _telemetrySubscription?.cancel();
     _telemetrySubscription = null;
-    await _receiveController?.dispose();
     _receiveController = null;
-    await _transferReceiver?.dispose();
     _transferReceiver = null;
-    await _connection?.close();
     _connection = null;
+    _connectStartedAt = null;
+    for (final subscription in subscriptions) {
+      await subscription?.cancel();
+    }
+    await receiveController?.dispose();
+    // Together, so a receiver slow to stop cannot leave the old socket open
+    // next to the new one.
+    await Future.wait<void>([
+      ?transferReceiver?.dispose(),
+      ?connection?.close(),
+    ]);
   }
 
   void _log(String message, {bool isError = false}) {
@@ -1102,7 +1183,7 @@ class ServiceRelayController {
       counterpart: knownCounterpart,
       timestamp: DateTime.now(),
       outcome: outcome,
-      excerpt: text,
+      excerpt: activityExcerpt(text),
     );
   }
 
@@ -1124,8 +1205,11 @@ class ServiceRelayController {
   Future<void> _publishStatus(ConnectionStatus status) async {
     _lastStatus = status;
     emit({'kind': 'status', 'status': status.name});
+    // With the laptop away, the notification stays "offline" between retries
+    // instead of flipping to "connecting" and back every half minute.
+    if (status == ConnectionStatus.searching && _reconnectAttempt > 1) return;
     final (title, text) = _notificationCopy(status);
-    await updateNotification(title, text);
+    await _notify(title, text, 'status ${status.name}');
   }
 
   (String, String) _notificationCopy(ConnectionStatus status) {

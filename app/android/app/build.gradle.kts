@@ -41,6 +41,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Installs beside the released app and leaves its pairing alone. The
+            // two are signed differently, so one cannot update the other.
+            applicationIdSuffix = ".debug"
+        }
         release {
             signingConfig = if (providers.environmentVariable("VIDYUT_KEYSTORE_PATH").orNull != null) {
                 signingConfigs.getByName("ciRelease")

@@ -33,9 +33,14 @@ class ActivityPreviewStore {
   }
 
   Future<void> _prune(Directory directory) async {
-    final files = directory.listSync().whereType<File>().toList()
-      ..sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
-    for (final file in files.skip(30)) {
+    final files = [
+      await for (final entry in directory.list())
+        if (entry is File)
+          (file: entry, modified: (await entry.stat()).modified),
+    ];
+    if (files.length <= 30) return;
+    files.sort((a, b) => b.modified.compareTo(a.modified));
+    for (final (:file, modified: _) in files.skip(30)) {
       await file.delete();
     }
   }

@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart' as hashes;
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:vidyut_files/vidyut_files.dart';
@@ -13,6 +12,7 @@ import '../shared/relay_connection.dart';
 import '../shared/transfer_crypto.dart';
 import '../shared/transfer_http_auth.dart';
 import '../shared/wire.dart';
+import 'phone_transfer_hasher.dart';
 import 'transfer_chunk_policy.dart';
 import 'transfer_history.dart';
 
@@ -32,6 +32,11 @@ class PhoneTransferReceiver {
     this.alertsEnabled,
     this.networkAllowed,
     this.destinationAvailable,
+    this.retryBackoff = const [
+      Duration(milliseconds: 250),
+      Duration(seconds: 1),
+      Duration(seconds: 2),
+    ],
     HttpClient? httpClient,
   }) : crypto = crypto ?? TransferCrypto(),
        _httpClient = httpClient ?? HttpClient();
@@ -50,10 +55,18 @@ class PhoneTransferReceiver {
   final Future<bool> Function()? alertsEnabled;
   final Future<bool> Function()? networkAllowed;
   final Future<bool> Function()? destinationAvailable;
+
+  /// Waits before asking again for a chunk that a network error interrupted.
+  final List<Duration> retryBackoff;
   final HttpClient _httpClient;
   StreamSubscription<Map<String, Object?>>? _subscription;
   Future<void> _serial = Future.value();
   bool _disposed = false;
+  final _disposal = Completer<void>();
+
+  /// Whether the laptop serves the range after the one it has confirmed. Most
+  /// refuse it, and are then only asked once per connection.
+  bool _servesNextRange = true;
 
   void start(RelayConnection connection, PairingCode pairing) {
     if (_disposed) {
@@ -80,6 +93,7 @@ class PhoneTransferReceiver {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    _disposal.complete();
     final subscription = _subscription;
     _subscription = null;
     // Close before awaiting [_serial] so an in-flight HTTP request is
@@ -152,9 +166,19 @@ class PhoneTransferReceiver {
     final root = await (rootDirectory ?? _defaultRoot)();
     _throwIfDisposed();
     await root.create(recursive: true);
+    crypto.prepareKey(
+      pairingSecret: pairing.secret,
+      transferId: offer.transferId,
+    );
     var batch = await _existingOrCreate(offer);
+    var handledFile = false;
     for (var index = 0; index < offer.files.length; index++) {
       final offeredFile = offer.files[index];
+      // The laptop repeats the whole offer for each file it moves on to. One
+      // that is already here would be downloaded again, refused, and recorded
+      // as failed.
+      if (batch.files[index].status == PhoneTransferStatus.completed) continue;
+      handledFile = true;
       if (offeredFile.size > effectiveMax) {
         _throwIfDisposed();
         connection.sendTransferControl({
@@ -191,7 +215,13 @@ class PhoneTransferReceiver {
         status: PhoneTransferStatus.active,
         confirmedOffset: offset,
       );
-      batch = await _replaceFile(batch, index, record);
+      batch = await _replaceFile(
+        batch,
+        index,
+        record,
+        // One request finishes the rest, and that is written as completed.
+        persist: offeredFile.size - offset > chunkBytes,
+      );
       _throwIfDisposed();
       connection.sendTransferControl({
         'v': 1,
@@ -228,12 +258,15 @@ class PhoneTransferReceiver {
             _throwIfDisposed();
             final pending = nextChunk;
             nextChunk = null;
-            final response = pending != null && nextOffset == offset
-                ? await pending
-                : await fetch(offset);
+            final response = await _confirmedChunk(
+              pending != null && nextOffset == offset ? pending : null,
+              () => fetch(offset),
+            );
             _throwIfDisposed();
             final following = offset + response.chunk.plaintextBytes;
-            if (!response.eof && following < offeredFile.size) {
+            if (_servesNextRange &&
+                !response.eof &&
+                following < offeredFile.size) {
               nextOffset = following;
               nextChunk = fetch(following);
             }
@@ -253,9 +286,9 @@ class PhoneTransferReceiver {
             // Resume reads the partial file's length, so the record and the
             // disk only need a checkpoint now and then, not every chunk.
             final now = DateTime.now();
+            final last = response.eof || offset == offeredFile.size;
             final checkpoint =
-                response.eof ||
-                offset == offeredFile.size ||
+                last ||
                 offset - lastCheckpointOffset >= _checkpointBytes ||
                 now.difference(lastCheckpoint) >= _checkpointInterval;
             if (checkpoint) {
@@ -267,7 +300,8 @@ class PhoneTransferReceiver {
               batch,
               index,
               record,
-              persist: checkpoint,
+              // The verified result is written right after the last chunk.
+              persist: checkpoint && !last,
             );
             _throwIfDisposed();
             connection.sendTransferControl({
@@ -287,8 +321,7 @@ class PhoneTransferReceiver {
           await sink.close();
         }
         _throwIfDisposed();
-        final digest = (await hashes.sha256.bind(partial.openRead()).first)
-            .toString();
+        final digest = await hashFileSha256(partial.path);
         _throwIfDisposed();
         if (digest != offeredFile.sha256 || offset != offeredFile.size) {
           if (await partial.exists()) await partial.delete();
@@ -360,6 +393,7 @@ class PhoneTransferReceiver {
         );
       }
     }
+    if (!handledFile) return;
     final failed = batch.files.any(
       (file) => file.status == PhoneTransferStatus.failed,
     );
@@ -391,6 +425,65 @@ class PhoneTransferReceiver {
     if (_disposed) throw const _TransferCancelled();
   }
 
+  /// The chunk at the offset this phone has just confirmed.
+  ///
+  /// The confirmation travels over the WebSocket and the request over HTTP, so
+  /// the laptop can see the request first and refuse it. That only needs a
+  /// moment. A dropped connection gets a few more tries as well: failing the
+  /// file here would throw away a download that can carry on.
+  Future<_DownloadChunk> _confirmedChunk(
+    Future<_DownloadChunk>? prefetched,
+    Future<_DownloadChunk> Function() fetch,
+  ) async {
+    if (prefetched != null) {
+      try {
+        return await prefetched;
+      } on _RangeNotConfirmed {
+        _servesNextRange = false;
+      } on Object catch (error) {
+        if (!_isTransient(error)) rethrow;
+      }
+    }
+    final waited = Stopwatch()..start();
+    var confirmationDelay = const Duration(milliseconds: 2);
+    var retries = 0;
+    while (true) {
+      _throwIfDisposed();
+      final Duration delay;
+      try {
+        return await fetch();
+      } on _RangeNotConfirmed {
+        if (waited.elapsed > _confirmationTimeout) rethrow;
+        delay = confirmationDelay;
+        if (confirmationDelay < const Duration(milliseconds: 250)) {
+          confirmationDelay *= 2;
+        }
+      } on Object catch (error) {
+        if (!_isTransient(error) || retries == retryBackoff.length) rethrow;
+        delay = retryBackoff[retries++];
+      }
+      await Future.any([Future<void>.delayed(delay), _disposal.future]);
+    }
+  }
+
+  static bool _isTransient(Object error) =>
+      error is SocketException ||
+      error is HttpException ||
+      error is TimeoutException;
+
+  /// Whether the laptop refused [offset] only because it has not seen it
+  /// confirmed yet. When it is ahead instead, waiting cannot help.
+  static bool _isUnconfirmedRange(String body, int offset) {
+    try {
+      final json = jsonDecode(body);
+      if (json is! Map || json['code'] != 'offset_not_confirmed') return false;
+      final confirmed = json['confirmedOffset'];
+      return confirmed is int && confirmed < offset;
+    } on FormatException {
+      return false;
+    }
+  }
+
   Future<_DownloadChunk> _getChunk({
     required PairingCode pairing,
     required String transferId,
@@ -412,6 +505,7 @@ class PhoneTransferReceiver {
       final body = await utf8.decodeStream(
         response.timeout(const Duration(seconds: 30)),
       );
+      if (_isUnconfirmedRange(body, offset)) throw const _RangeNotConfirmed();
       throw StateError(body);
     }
     final nonce = response.headers.value('x-vidyut-nonce');
@@ -449,10 +543,8 @@ class PhoneTransferReceiver {
   }
 
   Future<PhoneTransferBatch> _existingOrCreate(TransferOffer offer) async {
-    final existing = (await history.load()).where(
-      (batch) => batch.transferId == offer.transferId,
-    );
-    if (existing.isNotEmpty) return existing.first;
+    final existing = await history.loadBatch(offer.transferId);
+    if (existing != null) return existing;
     final now = DateTime.now().millisecondsSinceEpoch;
     final batch = PhoneTransferBatch(
       transferId: offer.transferId,
@@ -618,6 +710,16 @@ class _DownloadChunk {
 
   final EncryptedTransferChunk chunk;
   final bool eof;
+}
+
+/// How long a confirmed offset may take to reach the laptop.
+const _confirmationTimeout = Duration(seconds: 15);
+
+class _RangeNotConfirmed implements Exception {
+  const _RangeNotConfirmed();
+
+  @override
+  String toString() => 'The laptop did not confirm the last chunk.';
 }
 
 class _TransferCancelled implements Exception {

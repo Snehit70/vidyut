@@ -17,6 +17,7 @@ import {
 import {
   ReceiverProgressSessions,
 } from "./laptop-data-plane";
+import { hashFile } from "./file-hash";
 import { partialPathFor } from "./transfer-paths";
 
 export interface TransferCoordinatorOptions {
@@ -46,7 +47,7 @@ export class TransferCoordinator {
   }
 
   async handleDeviceConnected(
-    _deviceId: string,
+    deviceId: string,
     publishControl = this.options.publishControl,
   ): Promise<void> {
     const activeOffer = this.options.queue
@@ -54,7 +55,10 @@ export class TransferCoordinator {
       .batches.find(
         (batch) =>
           batch.direction === "laptop_to_phone" &&
-          batch.sourceDeviceId === undefined &&
+          // A download this phone had accepted is still active when the relay
+          // restarted under it. Nothing else would ever continue it.
+          (batch.sourceDeviceId === undefined ||
+            batch.sourceDeviceId === deviceId) &&
           batch.files.some((file) => file.status === "active"),
       );
     if (activeOffer) {
@@ -102,13 +106,20 @@ export class TransferCoordinator {
           code: "peer_disconnected",
         });
       };
-      if (this.options.progressSessions) {
-        await this.options.progressSessions.checkpointAnd(
-          this.options.queue,
-          batch.transferId,
-          file.fileId,
-          cleanup,
-        );
+      const sessions = this.options.progressSessions;
+      if (sessions) {
+        try {
+          await sessions.checkpointAnd(
+            this.options.queue,
+            batch.transferId,
+            file.fileId,
+            cleanup,
+          );
+        } catch {
+          // The checkpoint only records how far it got. Without this a file
+          // whose partial is gone stays active, and nothing after it starts.
+          await sessions.runExclusive(batch.transferId, file.fileId, cleanup);
+        }
       } else {
         await cleanup();
       }
@@ -145,7 +156,7 @@ export class TransferCoordinator {
         mime: mimeForPath(path),
         size: info.size,
         lastModifiedMs: info.mtimeMs,
-        sha256: await hashPath(path),
+        sha256: await hashFile(path, info.size),
         sourcePath: path,
         ...(folder === undefined ? {} : { folder }),
       });
@@ -197,6 +208,7 @@ export class TransferCoordinator {
         );
         return;
       case "transfer_progress":
+        if (this.isStaleProgress(message.transferId, message.fileId, message.confirmedOffset)) return;
         await this.options.queue.confirmProgress(
           message.transferId,
           message.fileId,
@@ -268,9 +280,7 @@ export class TransferCoordinator {
     transferId: string,
     includeActive: boolean,
   ): void {
-    const batch = this.options.queue.snapshot().batches.find(
-      (candidate) => candidate.transferId === transferId,
-    );
+    const batch = this.options.queue.batch(transferId);
     if (!batch || batch.direction !== "phone_to_laptop") return;
     for (const file of batch.files) {
       if (file.status === "completed") {
@@ -346,9 +356,7 @@ export class TransferCoordinator {
     if (offer.direction !== "phone_to_laptop") {
       throw new Error("Phone may only offer phone-to-laptop transfers.");
     }
-    const existingBatch = this.options.queue
-      .snapshot()
-      .batches.find((batch) => batch.transferId === offer.transferId);
+    const existingBatch = this.options.queue.batch(offer.transferId);
     const destinationPaths = new Map(
       offer.files.map((file) => [
         file.fileId,
@@ -380,9 +388,7 @@ export class TransferCoordinator {
       this.options.availableBytes ?? defaultAvailableBytes
     )(this.options.destinationDirectory);
     const currentBatch = existingBatch
-      ? this.options.queue
-          .snapshot()
-          .batches.find((batch) => batch.transferId === offer.transferId)
+      ? this.options.queue.batch(offer.transferId)
       : undefined;
     const requiredBytes = currentBatch
       ? currentBatch.files.reduce((total, file) => {
@@ -458,20 +464,30 @@ export class TransferCoordinator {
     return existingBatch ? "existing" : "new";
   }
 
+  /**
+   * Progress the phone sent before it heard that the file stopped, or that its
+   * next download already confirmed. An error would take the phone offline.
+   */
+  private isStaleProgress(transferId: string, fileId: string, confirmedOffset: number): boolean {
+    const file = this.options.queue.file(transferId, fileId);
+    return file !== undefined && (file.status !== "active" || confirmedOffset < file.confirmedOffset);
+  }
+
   private async acceptReceiverOffset(
     transferId: string,
     fileId: string,
     confirmedOffset: number,
     maxChunkBytes?: number,
   ): Promise<void> {
-    const snapshot = this.options.queue.snapshot();
-    const batch = snapshot.batches.find(
-      (candidate) => candidate.transferId === transferId,
+    const file = this.options.queue.file(
+      transferId,
+      fileId,
+      "laptop_to_phone",
     );
-    const file = batch?.files.find((candidate) => candidate.fileId === fileId);
-    if (!batch || !file || batch.direction !== "laptop_to_phone") {
+    if (!file) {
       throw new Error("Receiver accepted an unknown laptop transfer.");
     }
+    if (file.status !== "active") return; // It stopped before the phone answered.
     if (confirmedOffset < file.confirmedOffset || confirmedOffset > file.size) {
       throw new RangeError("Receiver offset is outside known progress.");
     }
@@ -500,8 +516,7 @@ export class TransferCoordinator {
   ): Promise<void> {
     if (fileId === undefined) {
       const fileIds = this.options.queue
-        .snapshot()
-        .batches.find((batch) => batch.transferId === transferId)
+        .batch(transferId)
         ?.files
         .filter((file) => file.status === "active")
         .map((file) => file.fileId) ?? [];
@@ -529,11 +544,17 @@ export class TransferCoordinator {
     fileId?: string,
   ): Promise<void> {
     if (fileId === undefined) {
+      // A paused file, or one queued again after a pause, still has a partial
+      // and a progress session to drop.
       const fileIds = this.options.queue
-        .snapshot()
-        .batches.find((batch) => batch.transferId === transferId)
+        .batch(transferId)
         ?.files
-        .filter((file) => file.status === "active")
+        .filter(
+          (file) =>
+            file.status === "active" ||
+            ((file.status === "paused" || file.status === "queued") &&
+              file.confirmedOffset > 0),
+        )
         .map((file) => file.fileId) ?? [];
       for (const id of fileIds) {
         await this.cancelTransfer(transferId, id);
@@ -546,10 +567,7 @@ export class TransferCoordinator {
       await this.options.queue.cancel(transferId, fileId);
       return;
     }
-    const file = this.options.queue
-      .snapshot()
-      .batches.find((batch) => batch.transferId === transferId)
-      ?.files.find((candidate) => candidate.fileId === fileId);
+    const file = this.options.queue.file(transferId, fileId);
     await sessions.checkpointAnd(
       this.options.queue,
       transferId,
@@ -573,8 +591,7 @@ export class TransferCoordinator {
   ): Promise<void> {
     const fileIds = fileId === undefined
       ? this.options.queue
-          .snapshot()
-          .batches.find((batch) => batch.transferId === transferId)
+          .batch(transferId)
           ?.files
           .filter((file) => file.status === "active")
           .map((file) => file.fileId) ?? []
@@ -608,14 +625,6 @@ function mimeForPath(path: string): string {
     mp4: "video/mp4",
     zip: "application/zip",
   } as Record<string, string>)[extension ?? ""] ?? "application/octet-stream";
-}
-
-async function hashPath(path: string): Promise<string> {
-  const hasher = new Bun.CryptoHasher("sha256");
-  for await (const chunk of Bun.file(path).stream()) {
-    hasher.update(chunk);
-  }
-  return hasher.digest("hex");
 }
 
 async function defaultAvailableBytes(path: string): Promise<number> {

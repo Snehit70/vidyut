@@ -46,7 +46,16 @@ export interface ControlState {
   pool: ControlPoolMeta | null;
   /** Null when this relay cannot show the phone screen. */
   screen: ScreenMirrorStatus | null;
+  /** Everything the tray shows. Sent back as `?seen=` to wait for it to move. */
+  stateKey: string;
 }
+
+/**
+ * How long a `?seen=` read is held open. The tray learns of a change, or of
+ * the Relay dying, at once; this only bounds how long a Relay that is stuck
+ * but still connected can pass for healthy.
+ */
+export const stateHoldMs = 15_000;
 
 /** One folder the phone may browse (ADR 0026), as the desktop shell shows it. */
 export interface SharedFolderInfo {
@@ -70,6 +79,8 @@ export interface ControlPlaneContext {
   clipboardHealth?: () => ClipboardHealth;
   authenticatedDeviceCount(): number;
   currentPayload(): PayloadFrame | undefined;
+  /** Resolves when the state may have moved, after `ms`, or when the caller hangs up. */
+  waitForStateChange?: (ms: number, signal: AbortSignal) => Promise<void>;
   persistPairingSecret?: (secret: string) => Promise<void>;
   kickDevices?: () => void;
   transferSnapshot?: () => unknown;
@@ -103,6 +114,8 @@ export async function handleControlRequest(
     return htmlShellResponse(controlState(context));
   }
   if (request.method === "GET" && path === "/control/v1/state") {
+    const seen = url.searchParams.get("seen");
+    if (seen !== null) await holdWhileUnchanged(seen, request.signal, context);
     return Response.json(controlState(context));
   }
   if (request.method === "GET" && path === "/ui/manrope.ttf") {
@@ -126,7 +139,7 @@ export async function handleControlRequest(
     return resumeClipboard(request, context);
   }
   if (request.method === "GET" && path === "/control/v1/transfers") {
-    return Response.json(context.transferSnapshot?.() ?? { v: 1, batches: [] });
+    return transferHistoryResponse(request, context);
   }
   if (request.method === "POST" && path === "/control/v1/transfers/enqueue") {
     return enqueueTransfers(request, context);
@@ -170,6 +183,41 @@ function fallbackSetupStatus(port: number): SetupStatusReader {
   return reader;
 }
 
+/** The history can be hundreds of KB and rarely changes, so a caller that has it gets a 304. */
+function transferHistoryResponse(request: Request, context: ControlPlaneContext): Response {
+  const body = JSON.stringify(context.transferSnapshot?.() ?? { v: 1, batches: [] });
+  const etag = `"${Bun.hash(body).toString(36)}"`;
+  if (request.headers.get("if-none-match") === etag) {
+    return new Response(null, { status: 304, headers: { etag } });
+  }
+  return new Response(body, {
+    headers: { "content-type": "application/json;charset=utf-8", etag },
+  });
+}
+
+async function holdWhileUnchanged(
+  seen: string,
+  signal: AbortSignal,
+  context: ControlPlaneContext,
+): Promise<void> {
+  const deadline = Date.now() + stateHoldMs;
+  while (context.waitForStateChange && !signal.aborted && stateKey(context) === seen) {
+    const left = deadline - Date.now();
+    if (left <= 0) return;
+    await context.waitForStateChange(left, signal);
+  }
+}
+
+function stateKey(context: ControlPlaneContext): string {
+  return `${syncStateOf(context.clipboardHealth?.())}:${context.authenticatedDeviceCount()}`;
+}
+
+function syncStateOf(clipboard: ClipboardHealth | undefined): DesktopSyncState {
+  // A broken watcher outranks a pause: resuming would not fix it.
+  if (clipboard?.status === "degraded") return "sync_needs_attention";
+  return clipboard?.paused ? "sync_paused" : "ready";
+}
+
 export function controlState(context: ControlPlaneContext): ControlState {
   const pairing = pairingOptions(context);
   const clipboard = context.clipboardHealth?.();
@@ -181,13 +229,7 @@ export function controlState(context: ControlPlaneContext): ControlState {
     port: context.port,
     pairingSecret: pairingSecretValue(context.pairingSecret),
     manual: pairingManualLine(pairing),
-    // A broken watcher outranks a pause: resuming would not fix it.
-    syncState:
-      clipboard?.status === "degraded"
-        ? "sync_needs_attention"
-        : clipboard?.paused
-          ? "sync_paused"
-          : "ready",
+    syncState: syncStateOf(clipboard),
     clipboard,
     authenticatedDeviceCount: context.authenticatedDeviceCount(),
     pool: payload
@@ -200,6 +242,7 @@ export function controlState(context: ControlPlaneContext): ControlState {
         }
       : null,
     screen: context.screen?.status() ?? null,
+    stateKey: stateKey(context),
   };
 }
 

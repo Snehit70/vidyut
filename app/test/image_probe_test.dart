@@ -54,4 +54,29 @@ void main() {
     expect(probe.width, 1);
     expect(probe.height, 1);
   });
+
+  test('fromFile finds a JPEG size that sits behind a large EXIF block', () {
+    final file = File(
+      '${Directory.systemTemp.createTempSync('vidyut_probe').path}/exif.jpg',
+    );
+    addTearDown(() => file.parent.deleteSync(recursive: true));
+    const exif = 60000;
+    file.writeAsBytesSync([
+      0xFF, 0xD8, 0xFF, 0xE1, exif >> 8, exif & 0xFF, //
+      ...List.filled(exif - 2, 0),
+      ..._jpeg1x1.skip(2),
+    ]);
+
+    final probe = ImageProbe.fromFile(file.path);
+    expect(probe.width, 1);
+    expect(probe.height, 1);
+  });
+
+  test('tells a whole picture from one still being written', () {
+    expect(ImageProbe.isComplete(_jpeg1x1), isTrue);
+    for (var length = 0; length < _jpeg1x1.length; length++) {
+      expect(ImageProbe.isComplete(_jpeg1x1.sublist(0, length)), isFalse);
+    }
+    expect(ImageProbe.isComplete(_png1x1), isFalse);
+  });
 }

@@ -132,7 +132,7 @@ class _CategoryFilter extends StatelessWidget {
       height: 48,
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 16),
         children: [
           _FilterPill(
             label: 'All',
@@ -165,23 +165,38 @@ class _FilterPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: PressableScale(
-        child: Material(
-          color: active ? scheme.primary : scheme.secondaryContainer,
-          borderRadius: BorderRadius.circular(999),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(999),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Text(
-                label,
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: active
-                      ? scheme.onPrimary
-                      : scheme.onSecondaryContainer,
+    // The pill is 32 px tall; the strip around it takes taps too.
+    return MergeSemantics(
+      child: Semantics(
+        button: true,
+        selected: active,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(0, 8, 8, 8),
+            child: PressableScale(
+              child: Material(
+                color: active ? scheme.primary : scheme.secondaryContainer,
+                borderRadius: BorderRadius.circular(999),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: onTap,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    child: Text(
+                      label,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: active
+                            ? scheme.onPrimary
+                            : scheme.onSecondaryContainer,
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),

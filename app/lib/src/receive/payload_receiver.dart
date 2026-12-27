@@ -267,6 +267,17 @@ class PayloadReceiveResult {
   final int? height;
 }
 
+/// Activity shows two lines of a text. The full text lives in
+/// [ReceivedTextRepository], so carrying more only makes every activity write,
+/// read and isolate message as large as the copy itself.
+const maxExcerptChars = 300;
+
+String activityExcerpt(String text) {
+  if (text.length <= maxExcerptChars) return text;
+  // By rune, so a character outside the basic plane is never cut in half.
+  return String.fromCharCodes(text.runes.take(maxExcerptChars));
+}
+
 typedef PayloadReceiverLog = void Function(String message, {bool isError});
 
 class PayloadReceiver {
@@ -303,17 +314,22 @@ class PayloadReceiver {
   /// Debug-log sink; the wiring-bug outcome logs loudly through this.
   final PayloadReceiverLog? log;
 
+  /// Frames are opened concurrently, so a large image can finish after the
+  /// text copied next. [superseded] answers whether a newer copy has arrived;
+  /// if so this one is kept for Activity but never reaches the clipboard.
   Future<PayloadReceiveResult> receive({
     required PayloadFrame frame,
     required String pairingSecret,
+    bool Function()? superseded,
   }) async {
     try {
       final plaintext = await crypto.decrypt(
         frame: frame,
         pairingSecret: pairingSecret,
       );
-      // Repository first (source of truth): whatever happens to the write,
-      // the notification tap can always re-copy from the repository.
+      // The clipboard write does not wait for storage, but the receipt waits
+      // for both: whatever happens to the write, the notification tap can
+      // always re-copy from the repository.
       switch (frame.type) {
         // A link is text as far as this device is concerned: it lands in the
         // clipboard and shows a receipt. The browser half is the laptop's job,
@@ -322,37 +338,59 @@ class PayloadReceiver {
         case PayloadType.text:
           final text = utf8.decode(plaintext);
           final html = await _openHtml(frame, pairingSecret);
-          await receivedTextRepository.saveLatest(text, id: frame.nonce);
+          if (superseded?.call() ?? false) {
+            await receivedTextRepository.saveToHistory(text, id: frame.nonce);
+            return PayloadReceiveResult.received(
+              'Text received; a newer copy replaced it.',
+              excerpt: activityExcerpt(text),
+            );
+          }
+          final saved = receivedTextRepository.saveLatest(
+            text,
+            id: frame.nonce,
+          );
+          // Awaited below; until then a failure must not count as unhandled.
+          saved.ignore();
           final outcome = await _tryWrite(
             () => clipboard.writeText(text, html: html),
           );
+          await saved;
           await notifier.showTextReceipt(
             _preview(text),
             copied: outcome == ClipboardWriteOutcome.confirmed,
           );
           await _maybeShowMiuiHint(outcome);
           return PayloadReceiveResult.received(
-            _message(
-              frame.type == PayloadType.link ? 'Link' : 'Text',
-              outcome,
-            ),
-            excerpt: text,
+            _message(frame.type == PayloadType.link ? 'Link' : 'Text', outcome),
+            excerpt: activityExcerpt(text),
           );
         case PayloadType.image:
-          final image = await receivedImageRepository.save(
+          final image = await receivedImageRepository.stage(
             plaintext,
             frame.mime,
             id: frame.nonce,
           );
+          final probe = ImageProbe.fromBytes(plaintext);
+          if (superseded?.call() ?? false) {
+            await receivedImageRepository.commit(image, latest: false);
+            return PayloadReceiveResult.received(
+              'Image received; a newer copy replaced it.',
+              imagePath: image.path,
+              mime: frame.mime.isEmpty ? null : frame.mime,
+              byteSize: plaintext.length,
+              width: probe.width,
+              height: probe.height,
+            );
+          }
           final outcome = await _tryWrite(
             () => imageClipboard.writeImage(image),
           );
+          await receivedImageRepository.commit(image);
           await notifier.showImageReceipt(
             frame.mime,
             copied: outcome == ClipboardWriteOutcome.confirmed,
           );
           await _maybeShowMiuiHint(outcome);
-          final probe = ImageProbe.fromBytes(plaintext);
           return PayloadReceiveResult.received(
             _message('Image', outcome),
             imagePath: image.path,
@@ -447,12 +485,17 @@ class PayloadReceiveController {
     required this.frames,
     required this.pairingSecret,
     required this.receiver,
+    this.isSuperseded,
     this.onResult,
   });
 
   final Stream<PayloadFrame> frames;
   final String pairingSecret;
   final PayloadReceiver receiver;
+
+  /// Whether a frame newer than this one has arrived. Asked just before the
+  /// clipboard write; see [PayloadReceiver.receive].
+  final bool Function(PayloadFrame frame)? isSuperseded;
   final void Function(PayloadFrame frame, PayloadReceiveResult result)?
   onResult;
   StreamSubscription<PayloadFrame>? _subscription;
@@ -471,6 +514,7 @@ class PayloadReceiveController {
     final result = await receiver.receive(
       frame: frame,
       pairingSecret: pairingSecret,
+      superseded: () => isSuperseded?.call(frame) ?? false,
     );
     onResult?.call(frame, result);
   }

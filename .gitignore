@@ -54,3 +54,6 @@ app/**/*.apk
 app/**/.project
 app/**/.classpath
 app/**/.settings/
+
+# Clipboard helper
+src-clip/target/
