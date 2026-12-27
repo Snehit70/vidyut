@@ -55,6 +55,19 @@ class FakeClipboard implements WatchableClipboardAdapter {
   }
 }
 
+const text = (value: string): ClipboardPayload => ({
+  type: "text",
+  mime: "text/plain",
+  data: new TextEncoder().encode(value),
+});
+
+const fromPhone = (value: string, ts: number) =>
+  encryptPayload(
+    { type: "text", mime: "text/plain", origin: "phone", ts },
+    new TextEncoder().encode(value),
+    "pairing-secret",
+  );
+
 describe("clipboard sync", () => {
   test("publishes local clipboard changes into the encrypted pool", async () => {
     const pool = new PayloadPool();
@@ -268,6 +281,112 @@ describe("clipboard sync", () => {
     await clipboard.changeTo({ type: "image", mime: "image/png", data: png });
     expect(pool.current?.nonce).toBe(frame.nonce);
     stop();
+  });
+
+  test("two quick incoming payloads are not published back, however late their echoes are read", async () => {
+    const pool = new PayloadPool();
+    const clipboard = new FakeClipboard();
+    const stop = startClipboardSync({
+      clipboard,
+      pool,
+      pairingSecret: "pairing-secret",
+      origin: "laptop",
+      now: () => 1_800_000_020_050,
+    });
+    await pool.publish(await fromPhone("one", 1_800_000_020_041));
+    await waitUntil(() => clipboard.writes.length === 1, "first write");
+    const second = await fromPhone("two", 1_800_000_020_042);
+    await pool.publish(second);
+    await waitUntil(() => clipboard.writes.length === 2, "second write");
+
+    // Each write fires the watcher, and both reads may already see the second.
+    await clipboard.changeTo(text("two"));
+    await clipboard.changeTo(text("two"));
+    expect(pool.current?.nonce).toBe(second.nonce);
+
+    // Or the first is read before the second lands.
+    const third = await fromPhone("three", 1_800_000_020_043);
+    await pool.publish(third);
+    await waitUntil(() => clipboard.writes.length === 3, "third write");
+    await clipboard.changeTo(text("two"));
+    await clipboard.changeTo(text("three"));
+    expect(pool.current?.nonce).toBe(third.nonce);
+    stop();
+  });
+
+  test("recognises the echo of a write that took longer than the echo window", async () => {
+    const pool = new PayloadPool();
+    const clipboard = new FakeClipboard();
+    let now = 1_800_000_020_060;
+    clipboard.write = async (payload) => {
+      now += 9_000;
+      clipboard.writes.push(payload);
+    };
+    const stop = startClipboardSync({
+      clipboard,
+      pool,
+      pairingSecret: "pairing-secret",
+      origin: "laptop",
+      now: () => now,
+    });
+    const frame = await fromPhone("slow image", now);
+    await pool.publish(frame);
+    await waitUntil(() => clipboard.writes.length === 1, "clipboard write");
+    await clipboard.changeTo(text("slow image"));
+    expect(pool.current?.nonce).toBe(frame.nonce);
+    stop();
+  });
+
+  test("a payload replaced while it was opened is not written over the newer one", async () => {
+    const pool = new PayloadPool();
+    const clipboard = new FakeClipboard();
+    const stop = startClipboardSync({
+      clipboard,
+      pool,
+      pairingSecret: "pairing-secret",
+      origin: "laptop",
+      now: () => 1_800_000_020_070,
+    });
+    // Large enough that the small one is opened first.
+    const large = await fromPhone("x".repeat(12 * 1024 * 1024), 1_800_000_020_071);
+    const small = await fromPhone("newest", 1_800_000_020_072);
+    await Promise.all([pool.publish(large), pool.publish(small)]);
+    await waitUntil(() => clipboard.writes.length > 0, "clipboard write");
+    await Bun.sleep(150);
+
+    expect(clipboard.writes.map((write) => new TextDecoder().decode(write.data).slice(0, 6))).toEqual(["newest"]);
+    stop();
+  });
+
+  test("restarts a watcher that dies, and stays up when it cannot start", async () => {
+    const clipboard = new FakeClipboard();
+    const health: string[] = [];
+    let starts = 0;
+    const watch = clipboard.watch.bind(clipboard);
+    clipboard.watch = (...args) => {
+      starts += 1;
+      if (starts === 1) throw new Error("wl-paste not found");
+      return watch(...args);
+    };
+    const stop = startClipboardSync({
+      clipboard,
+      pool: new PayloadPool(),
+      pairingSecret: "pairing-secret",
+      origin: "laptop",
+      now: Date.now,
+      watchRestartMs: 5,
+      onHealthChange: (next) => health.push(next.status),
+    });
+    await waitUntil(() => starts === 2, "a restart");
+    clipboard.becomeReady();
+    clipboard.fail(new Error("wl-paste --watch failed: exit 1"));
+    await waitUntil(() => starts === 3, "another restart");
+    expect(health).toEqual(["degraded", "healthy", "degraded"]);
+
+    clipboard.fail(new Error("wl-paste --watch failed: exit 1"));
+    stop();
+    await Bun.sleep(60);
+    expect(starts).toBe(3);
   });
 
   test("reports watcher readiness and degradation", () => {

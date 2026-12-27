@@ -62,10 +62,15 @@
   }
   var snackTimer;
   var lastSecret = "";
+  var lastPairing = "";
   var state = {};
   var missed = 0;
   var lastGoodAt = 0;
   var lastSetupRows = null;
+  var loadedOnce = false;
+  var lastTransfers = null;
+  var transfersTag = "";
+  var painted = {};
   var MISSES_BEFORE_DOWN = 2;
 
   function $(id) { return document.getElementById(id); }
@@ -84,9 +89,18 @@
     snackTimer = setTimeout(function () { el.hidden = true; }, 2800);
   }
 
+  // Both skip a write that changes nothing. Each poll re-renders the same
+  // state, and writing it anyway costs a layout, drops keyboard focus from the
+  // buttons inside a list, and re-announces the live regions.
   function setText(id, value) {
     var node = $(id);
-    if (node) node.textContent = value;
+    if (node && node.textContent !== String(value)) node.textContent = value;
+  }
+
+  function setHtml(id, html) {
+    if (painted[id] === html) return;
+    painted[id] = html;
+    $(id).innerHTML = html;
   }
 
   function setAllText(id, value) {
@@ -125,10 +139,16 @@
     setText("pairing-hint", Number(next.authenticatedDeviceCount) > 0
       ? "Already paired. Scan again to add another phone."
       : "Point the phone at this QR. The Relay is reachable only on this WiFi network.");
-    if (next.pairingSecret !== lastSecret) {
-      lastSecret = next.pairingSecret;
-      $("qr").src = "/control/v1/qr.svg?v=" + encodeURIComponent(next.pairingSecret);
+    lastSecret = next.pairingSecret;
+    // The code carries the address too, and a laptop changes networks.
+    if (pairingKey(next) !== lastPairing) {
+      lastPairing = pairingKey(next);
+      $("qr").src = "/control/v1/qr.svg?v=" + encodeURIComponent(lastPairing);
     }
+  }
+
+  function pairingKey(next) {
+    return next.host + ":" + next.port + ":" + next.pairingSecret;
   }
 
   function pausedUntil(next) {
@@ -234,6 +254,12 @@
     if (focusTab) $("tab-" + id).focus();
   }
 
+  // Only the open pane is kept fresh, so opening one catches it up.
+  function openPane(id, focusTab) {
+    selectPane(id, focusTab);
+    loadPane(id);
+  }
+
   function batchLabel(status) {
     if (status === "completed_with_issues") return "Completed with issues";
     if (status === "waiting_for_source") return "Waiting for source";
@@ -286,7 +312,6 @@
   }
 
   function renderTransfers(snapshot) {
-    var list = $("transfers");
     var summary = $("file-summary");
     var batches = snapshot && Array.isArray(snapshot.batches) ? snapshot.batches : [];
     var ordered = batches.slice().sort(function (a, b) {
@@ -301,14 +326,14 @@
 
     summary.hidden = !ordered.length;
     if (ordered.length) {
-      summary.innerHTML =
+      setHtml("file-summary",
         '<div><b>' + active.length + '</b><span>Active</span></div>' +
         '<div><b>' + ordered.length + '</b><span>Transfers</span></div>' +
-        '<div class="' + (attention.length ? "bad" : "") + '"><b>' + attention.length + '</b><span>Need attention</span></div>';
+        '<div class="' + (attention.length ? "bad" : "") + '"><b>' + attention.length + '</b><span>Need attention</span></div>');
     }
 
     if (!ordered.length) {
-      list.innerHTML = '<li class="empty">No transfers yet.</li>';
+      setHtml("transfers", '<li class="empty">No transfers yet.</li>');
       return;
     }
     var html = "";
@@ -320,21 +345,20 @@
     html += ordered
       .filter(function (batch) { return ATTENTION.indexOf(batch.status) === -1; })
       .map(batchRow).join("");
-    list.innerHTML = html;
+    setHtml("transfers", html);
   }
 
   function renderSharedFolders(folders) {
-    var list = $("shared-folders");
     if (!folders.length) {
-      list.innerHTML = '<li class="empty">Nothing is shared, so the phone has nothing to browse.</li>';
+      setHtml("shared-folders", '<li class="empty">Nothing is shared, so the phone has nothing to browse.</li>');
       return;
     }
-    list.innerHTML = folders.map(function (folder) {
+    setHtml("shared-folders", folders.map(function (folder) {
       return '<li><svg class="icon' + (folder.exists ? "" : " warn") + '" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-folderOpen"/></svg>' +
         '<div class="grow"><div class="row-title path">' + escapeHtml(folder.path) + '</div>' +
         (folder.exists ? "" : '<div class="row-fix">This folder is missing, so the phone cannot see it.</div>') +
         '</div><button type="button" class="btn outlined" data-unshare="' + escapeHtml(folder.path) + '">Stop sharing</button></li>';
-    }).join("");
+    }).join(""));
   }
 
   function showShareError(text) {
@@ -385,11 +409,10 @@
   });
 
   function renderSetup(snapshot, checkedAt) {
-    var list = $("setup");
     var summary = $("setup-summary");
     var rows = snapshot && Array.isArray(snapshot.rows) ? snapshot.rows.slice() : [];
     if (!rows.length) {
-      list.innerHTML = '<li class="empty">Checking laptop setup status.</li>';
+      setHtml("setup", '<li class="empty">Checking laptop setup status.</li>');
       return;
     }
     lastSetupRows = rows;
@@ -405,19 +428,19 @@
     });
     var broken = rows.filter(function (row) { return !row.ok; });
     summary.hidden = false;
-    summary.innerHTML = broken.length
+    setHtml("setup-summary", broken.length
       ? '<div class="bad"><b>' + broken.length + '</b><span>Needs a fix</span></div>' +
         '<div><b>' + (rows.length - broken.length) + '</b><span>Healthy</span></div>'
-      : '<div><b>' + rows.length + '</b><span>All clear</span></div>';
-    list.innerHTML = rows.map(function (row) {
+      : '<div><b>' + rows.length + '</b><span>All clear</span></div>');
+    setHtml("setup", rows.map(function (row) {
       var title = SETUP_TITLES[row.id] || row.id;
       var fix = row.fix ? '<div class="row-fix">' + escapeHtml(row.fix) + '</div>' : "";
       return '<li><svg class="icon ' + (row.ok ? "good" : "warn") + '" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#i-' +
         (row.ok ? "checkCircle" : "warningAmber") + '"/></svg>' +
         '<div class="grow"><div class="row-title">' + escapeHtml(title) + '</div>' +
         '<div class="row-detail">' + escapeHtml(row.detail || "") + '</div>' + fix + '</div></li>';
-    }).join("");
-    if (checkedAt) $("setup-checked").textContent = "Checked " + ago(checkedAt) + ".";
+    }).join(""));
+    if (checkedAt) setText("setup-checked", "Checked " + ago(checkedAt) + ".");
   }
 
   function escapeHtml(value) {
@@ -432,6 +455,36 @@
     var response = await fetch(path, { cache: "no-store" });
     if (!response.ok) throw new Error(String(response.status));
     return response.json();
+  }
+
+  // The history is the one large answer here. The Relay says 304 while it is
+  // unchanged; the rows are still redrawn, because they say how long ago.
+  async function loadTransfers() {
+    var response = await fetch("/control/v1/transfers", {
+      cache: "no-store",
+      headers: transfersTag ? { "if-none-match": transfersTag } : {}
+    });
+    if (response.status !== 304) {
+      if (!response.ok) throw new Error(String(response.status));
+      lastTransfers = await response.json();
+      transfersTag = response.headers.get("etag") || "";
+    }
+    renderTransfers(lastTransfers);
+  }
+
+  async function loadSharedFolders() {
+    renderSharedFolders((await getJson("/control/v1/shared-folders")).folders || []);
+  }
+
+  async function loadSetup() {
+    var probed = await getJson("/control/v1/setup");
+    renderSetup(probed, probed.checkedAtMs);
+  }
+
+  /** Each part keeps what it last showed when its read fails. */
+  function loadPane(id) {
+    var parts = id === "files" ? [loadTransfers, loadSharedFolders] : id === "setup" ? [loadSetup] : [];
+    return Promise.all(parts.map(function (load) { return load().catch(function () {}); }));
   }
 
   var refreshing = false;
@@ -462,14 +515,12 @@
       // window does not yank a pane out from under someone mid-task.
       var isPaired = Number(state.authenticatedDeviceCount || 0) > 0;
       if (isPaired !== wasPaired) selectPane(defaultPane(), false);
-      try { renderTransfers(await getJson("/control/v1/transfers"), lastGoodAt); }
-      catch (err) { /* keep the last transfer history */ }
-      try { renderSharedFolders((await getJson("/control/v1/shared-folders")).folders || []); }
-      catch (err) { /* keep the last shared folder list */ }
-      try {
-        var probed = await getJson("/control/v1/setup");
-        renderSetup(probed, probed.checkedAtMs);
-      } catch (err) { /* keep the last laptop setup status */ }
+      if (loadedOnce) {
+        await loadPane(document.body.getAttribute("data-pane"));
+      } else {
+        loadedOnce = true;
+        await Promise.all([loadPane("files"), loadPane("setup")]);
+      }
     } finally {
       refreshing = false;
     }
@@ -586,7 +637,7 @@
     try {
       var queued = await tauriCore().invoke("pick_and_send_files");
       if (!queued) return;
-      selectPane("files", false);
+      openPane("files", false);
       snack("Queued.");
       await refresh();
     } catch (err) {
@@ -647,7 +698,7 @@
   // Sidebar navigation: click, arrow keys, and Ctrl+1..4.
   $("nav").addEventListener("click", function (event) {
     var tab = event.target.closest("[data-pane]");
-    if (tab) selectPane(tab.getAttribute("data-pane"), false);
+    if (tab) openPane(tab.getAttribute("data-pane"), false);
   });
   $("nav").addEventListener("keydown", function (event) {
     var step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
@@ -655,7 +706,7 @@
     event.preventDefault();
     var current = PANES.indexOf(document.body.getAttribute("data-pane"));
     var next = (current + step + PANES.length) % PANES.length;
-    selectPane(PANES[next], true);
+    openPane(PANES[next], true);
   });
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape" && !$("rotate-confirm").hidden) {
@@ -665,7 +716,7 @@
     if (!event.ctrlKey && !event.metaKey) return;
     if (event.key >= "1" && event.key <= "4") {
       event.preventDefault();
-      selectPane(PANES[Number(event.key) - 1], false);
+      openPane(PANES[Number(event.key) - 1], false);
     }
     if (event.key.toLowerCase() === "o") {
       event.preventDefault();
@@ -691,6 +742,7 @@
 
   state = bootState();
   lastSecret = state.pairingSecret || "";
+  lastPairing = pairingKey(state);
   selectPane(defaultPane(), false);
   markShellOnly();
   $("quit-shell").addEventListener("click", quitShell);
@@ -704,11 +756,22 @@
     setTimeout(function () { waitTauri(tries - 1); }, 200);
   })(10);
   refresh();
-  // Keep polling even while the window is hidden. Hiding to the tray is this
-  // shell's normal state, so a visibility guard would leave it blind exactly
-  // when it is supposed to be reporting health.
-  setInterval(refresh, POLL_MS);
+  // Hidden to the tray is this shell's normal state, and nobody can read a
+  // hidden page, so it does not poll then. The tray watches the Relay from the
+  // Rust side and keeps reporting health. WebKitGTK marks the page hidden when
+  // Tauri hides the window, and visible again when it is shown.
+  var pollTimer = null;
+  function followVisibility() {
+    clearInterval(pollTimer);
+    pollTimer = document.hidden ? null : setInterval(refresh, POLL_MS);
+  }
+  followVisibility();
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) refresh();
+    followVisibility();
+    if (document.hidden) return;
+    // What is on screen may be hours old. One failed read is a hiccup when the
+    // last good one was seconds ago, but here it is all there is to go on.
+    missed = Math.max(missed, MISSES_BEFORE_DOWN - 1);
+    refresh();
   });
 })();

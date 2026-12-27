@@ -16,6 +16,7 @@ import {
   type SharedFolderControl,
 } from "./control-plane";
 import {
+  isLoopbackHost,
   isTrustedWebSocketOrigin,
   rejectUntrustedControlRequest,
 } from "./local-origin";
@@ -62,7 +63,8 @@ interface RelayOptions {
   logger?: Logger;
   clipboardHealth?: () => ClipboardHealth;
   relayName?: string;
-  pairingHost?: string;
+  /** A function is asked on every read, so a laptop that changes networks shows its new address. */
+  pairingHost?: string | (() => string);
   persistPairingSecret?: (secret: string) => Promise<void>;
   transferSnapshot?: () => unknown;
   enqueueLaptopFiles?: (paths: string[]) => Promise<unknown>;
@@ -95,17 +97,30 @@ const defaultStaleAfterMs = 90_000;
 // the secret by now is a scanner or a stuck client, and holding it open only
 // lets it sit on a challenge.
 const defaultAuthTimeoutMs = 10_000;
+const telemetryIntervalMs = 5_000;
+/**
+ * A device this far behind gets only the newest payload, once it catches up.
+ * The Pool is latest-wins, so queueing the older ones would spend the phone's
+ * WiFi on images it is about to replace.
+ */
+const payloadBacklogBytes = 1024 * 1024;
 
 interface DeviceSocketData {
   connId: string;
   remote: string;
   challenge: string;
   authenticated: boolean;
+  /** Set while an `auth` is being checked, so a second one cannot run beside it. */
+  authenticating?: boolean;
   deviceId?: string;
   connectedAt: number;
   lastSeen: number;
   telemetrySubscribed: boolean;
   authTimer?: ReturnType<typeof setTimeout>;
+  /** Settles when every transfer control message received so far has been handled. */
+  controlTail?: Promise<void>;
+  /** The newest payload this device was too far behind to take. */
+  waitingPayload?: string | undefined;
   /** Set once `sealed_control` is negotiated; every later control message goes through it. */
   sealer?: SessionSealer;
   /** Set on a screen mirror socket, which carries video records and nothing else. */
@@ -130,9 +145,6 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
   const devices = new Set<RelaySocket>();
   const startedAt = Date.now();
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? defaultHeartbeatIntervalMs;
-  // One cached probe per Relay. Probing forks several processes, and the
-  // control plane is read on a poll, so an uncached read storms the machine.
-  const setupStatusReader = createSetupStatusReader();
   const staleAfterMs = options.staleAfterMs ?? defaultStaleAfterMs;
   const unsubscribe = pool.subscribe((frame, source) => {
     logger.info("payload_published", {
@@ -140,7 +152,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
       ...frameIdentity(frame),
       relayLagMs: Date.now() - frame.ts,
     });
-    const recipients = broadcast(devices, source, { v: 1, kind: "payload", frame });
+    const recipients = broadcastPayload(logger, devices, source, frame);
     logger.info("payload_broadcast", { nonce: frame.nonce, frameTs: frame.ts, recipients, replay: false });
   });
 
@@ -164,12 +176,29 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
           options.deviceDisconnected,
           socket.data.deviceId,
         );
+        stateChanged();
         socket.terminate();
         continue;
       }
       socket.ping();
     }
   }, heartbeatIntervalMs);
+  const stateWaiters = new Set<() => void>();
+  const stateChanged = () => {
+    for (const wake of [...stateWaiters]) wake();
+  };
+  const waitForStateChange = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        stateWaiters.delete(done);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      stateWaiters.add(done);
+      signal.addEventListener("abort", done);
+    });
   const sampleTelemetry = options.telemetry ?? sampleLaptopTelemetry;
   const sendTelemetry = (candidates: RelaySocket[]) => {
     const recipients = candidates.filter(isTelemetryRecipient);
@@ -177,7 +206,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
     void sampleTelemetry().then(
       (telemetry) => {
         for (const socket of recipients) {
-          if (isTelemetryRecipient(socket)) send(socket, telemetry);
+          if (isTelemetryRecipient(socket)) send(logger, socket, telemetry);
         }
       },
       (error) => logger.error("telemetry_sampling_failed", {
@@ -186,10 +215,22 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
     );
   };
   // Sampling reads /proc and /sys, and every sample wakes the phone's radio.
-  // Only phones showing the numbers right now get them.
-  const telemetryInterval = setInterval(() => {
-    sendTelemetry([...devices]);
-  }, 5_000);
+  // Only phones showing the numbers right now get them, and with none the
+  // timer stops, so an idle Relay stays asleep.
+  let telemetryInterval: ReturnType<typeof setInterval> | undefined;
+  const startTelemetry = (socket: RelaySocket) => {
+    if (!isTelemetryRecipient(socket)) return;
+    sendTelemetry([socket]);
+    telemetryInterval ??= setInterval(() => {
+      const recipients = [...devices].filter(isTelemetryRecipient);
+      if (recipients.length === 0) {
+        clearInterval(telemetryInterval);
+        telemetryInterval = undefined;
+        return;
+      }
+      sendTelemetry(recipients);
+    }, telemetryIntervalMs);
+  };
 
   const server = Bun.serve<DeviceSocketData>({
     hostname: options.hostname,
@@ -238,6 +279,11 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
       }
       const isLoopback = isLoopbackAddress(address?.address);
       if (pathname.startsWith("/transfer/v1/")) {
+        // Bun drops a request whose handler is quiet for 10 s, and hashing a
+        // few large files takes longer than that before there is an answer.
+        if (isLoopback && pathname === "/transfer/v1/local/enqueue") {
+          bunServer.timeout(request, 0);
+        }
         const response = await options.transferHttp?.(request, {
           isLoopback,
         });
@@ -253,8 +299,11 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
         const snapshot = healthSnapshot(startedAt, devices, pool.current, options.clipboardHealth?.());
         // The detail (device IPs, what was last copied and when) is for the
         // person at this laptop. Anyone else on the WiFi learns only that a
-        // Relay is up.
-        return Response.json(isLoopback ? snapshot : { status: snapshot.status });
+        // Relay is up, and so does a web page that reached loopback under its
+        // own hostname.
+        const local = isLoopback &&
+          isLoopbackHost(request.headers.get("host"), bunServer.port ?? options.port);
+        return Response.json(local ? snapshot : { status: snapshot.status });
       }
       if (isControlPath(pathname)) {
         if (!isLoopback) {
@@ -269,14 +318,20 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
           logger.warn("control_request_rejected", { method: request.method, pathname });
           return rejection;
         }
+        // Both answer later than Bun's 10 s cut-off: one hashes files first,
+        // the other holds until the state moves.
+        if (pathname === "/control/v1/transfers/enqueue" || pathname === "/control/v1/state") {
+          bunServer.timeout(request, 0);
+        }
         return handleControlRequest(request, {
           pairingSecret,
-          pairingHost: options.pairingHost ?? getPairingHost(options.hostname),
+          pairingHost: currentPairingHost(options),
           port,
           relayName: options.relayName ?? "Vidyut Relay",
           authenticatedDeviceCount: () =>
             [...devices].filter((socket) => socket.data.authenticated).length,
           currentPayload: () => pool.current,
+          waitForStateChange,
           kickDevices() {
             for (const socket of devices) {
               socket.close(1008, "pairing_secret_rotated");
@@ -303,7 +358,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
           ...(options.clipboardPause && {
             clipboardPause: options.clipboardPause,
           }),
-          setupStatus: options.setupStatus ?? setupStatusReader,
+          setupStatus,
         });
       }
       return new Response("Vidyut relay", { status: 200 });
@@ -318,6 +373,12 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
         websocketMessageLimit(options.maxPayloadBytes),
         maxScreenRecordBytes + websocketEnvelopeBytes,
       ),
+      // Bun's default is 16 MiB, past which it silently discards every later
+      // message until the backlog drains. One image payload is larger than
+      // that, so on slow WiFi the control messages behind it vanished, and a
+      // sealed session cannot survive a missing message. Two payloads fit:
+      // one going out, and one sent as the first reaches its end.
+      backpressureLimit: 2 * websocketMessageLimit(options.maxPayloadBytes),
       open(socket) {
         const screenStreamId = socket.data.screenStreamId;
         if (screenStreamId !== undefined) {
@@ -342,7 +403,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
           });
           socket.close(1008, "auth_timeout");
         }, options.authTimeoutMs ?? defaultAuthTimeoutMs);
-        send(socket, {
+        send(logger, socket, {
           v: 1,
           kind: "hello",
           challenge: socket.data.challenge,
@@ -394,12 +455,18 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
         }
 
         if (!socket.data.authenticated) {
+          if (socket.data.authenticating) {
+            socket.close(1008, "auth_required");
+            return;
+          }
+          socket.data.authenticating = true;
           await authenticate(
             logger,
             socket,
             message,
             pairingSecret.value,
-            pool.current,
+            () => devices.has(socket),
+            () => pool.current,
             relayHealth(options.relayName ?? "Vidyut Relay", options.clipboardHealth?.()),
           );
           if (socket.data.authenticated) {
@@ -407,9 +474,10 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
             notifyDeviceConnected(
               options.deviceConnected,
               socket.data.deviceId,
-              (message) => send(socket, message),
+              (message) => send(logger, socket, message),
             );
-            sendTelemetry([socket]);
+            startTelemetry(socket);
+            stateChanged();
           }
           return;
         }
@@ -418,7 +486,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
           const active = message.active === true;
           const changed = socket.data.telemetrySubscribed !== active;
           socket.data.telemetrySubscribed = active;
-          if (active && changed) sendTelemetry([socket]);
+          if (active && changed) startTelemetry(socket);
           return;
         }
 
@@ -428,40 +496,20 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
         }
 
         if (message.kind === "screen_start") {
-          answerScreenStart(socket, message, options.screen);
+          answerScreenStart(logger, socket, message, options.screen);
           return;
         }
 
         if (isTransferControlMessage(message)) {
-          try {
-            await options.transferControl?.(
-              message,
-              socket.data.deviceId ?? "unknown",
-            );
-          } catch (error) {
-            logger.error("transfer_control_failed", {
-              connId: socket.data.connId,
-              deviceId: socket.data.deviceId,
-              kind: message.kind,
-              transferId: transferIdOf(message),
-              error: error instanceof Error ? error.message : String(error),
-            });
-            sendError(
-              logger,
-              socket,
-              "transfer_control_failed",
-              "Transfer control could not be processed.",
-            );
-            return;
-          }
-          const recipients = broadcast(devices, socket, message);
-          logger.info("transfer_control_routed", {
-            connId: socket.data.connId,
-            deviceId: socket.data.deviceId,
-            kind: message.kind,
-            transferId: transferIdOf(message),
-            recipients,
-          });
+          // Bun starts the next message while this one still awaits, and an
+          // offer touches the disk before the queue knows it. Unordered, a
+          // quick cancel found no such transfer and the offer then started.
+          const control = message;
+          const routed = (socket.data.controlTail ?? Promise.resolve()).then(() =>
+            routeTransferControl(logger, devices, socket, control, options.transferControl),
+          );
+          socket.data.controlTail = routed.catch(() => undefined);
+          await routed;
           return;
         }
 
@@ -495,12 +543,18 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
             currentTs: pool.current?.ts,
           });
         }
-        send(socket, {
+        send(logger, socket, {
           v: 1,
           kind: "ack",
           ts: message.frame.ts,
           ...(!accepted && { stale: true as const }),
         });
+      },
+      drain(socket) {
+        const waiting = socket.data.waitingPayload;
+        if (waiting === undefined || socket.getBufferedAmount() > payloadBacklogBytes) return;
+        socket.data.waitingPayload = undefined;
+        deliver(logger, socket, waiting);
       },
       pong(socket) {
         socket.data.lastSeen = Date.now();
@@ -528,6 +582,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
           wsCode,
           wsReason,
         });
+        if (socket.data.authenticated) stateChanged();
         notifyDeviceDisconnected(
           devices,
           options.deviceDisconnected,
@@ -537,11 +592,19 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
     },
   });
 
+  // One cached probe per Relay. Probing forks several processes, and the
+  // control plane is read on a poll, so an uncached read storms the machine.
+  // Made after the listen, because the firewall row is about this port.
+  const setupStatus: SetupStatusReader = options.setupStatus ??
+    createSetupStatusReader({ deps: { port: server.port ?? options.port } });
+
   return {
     url: `ws://${server.hostname}:${server.port}`,
     pool,
     publishHealth() {
+      stateChanged();
       broadcast(
+        logger,
         devices,
         undefined,
         {
@@ -558,7 +621,7 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
       if (!isTransferControlMessage(message)) {
         throw new TypeError("Invalid transfer control message.");
       }
-      const recipients = broadcast(devices, undefined, message);
+      const recipients = broadcast(logger, devices, undefined, message);
       logger.info("transfer_control_routed", {
         origin: "local",
         kind: message.kind,
@@ -573,8 +636,50 @@ export async function createRelay(options: RelayOptions): Promise<RelayHandle> {
       options.screen?.stop();
       server.stop(true);
       devices.clear();
+      stateChanged();
     },
   };
+}
+
+async function routeTransferControl(
+  logger: Logger,
+  devices: Set<RelaySocket>,
+  socket: RelaySocket,
+  message: TransferControlMessage,
+  transferControl: RelayOptions["transferControl"],
+): Promise<void> {
+  try {
+    await transferControl?.(message, socket.data.deviceId ?? "unknown");
+  } catch (error) {
+    logger.error("transfer_control_failed", {
+      connId: socket.data.connId,
+      deviceId: socket.data.deviceId,
+      kind: message.kind,
+      transferId: transferIdOf(message),
+      error: error instanceof Error ? error.message : String(error),
+    });
+    sendError(
+      logger,
+      socket,
+      "transfer_control_failed",
+      "Transfer control could not be processed.",
+    );
+    return;
+  }
+  const recipients = broadcast(logger, devices, socket, message);
+  logger.info("transfer_control_routed", {
+    connId: socket.data.connId,
+    deviceId: socket.data.deviceId,
+    kind: message.kind,
+    transferId: transferIdOf(message),
+    recipients,
+  });
+}
+
+function currentPairingHost(options: RelayOptions): string {
+  const host = options.pairingHost;
+  if (typeof host === "function") return host();
+  return host ?? getPairingHost(options.hostname);
 }
 
 /**
@@ -648,7 +753,8 @@ async function authenticate(
   socket: RelaySocket,
   message: RelayMessage,
   pairingSecret: string,
-  currentPayload: PayloadFrame | undefined,
+  isConnected: () => boolean,
+  latestPayload: () => PayloadFrame | undefined,
   health: RelayHealth,
 ): Promise<void> {
   if (message.kind !== "auth") {
@@ -665,6 +771,10 @@ async function authenticate(
     socket.close(1008, "auth_failed");
     return;
   }
+
+  // The phone hung up while its proof was checked. Its close already ran, so
+  // marking it connected now would leave it connected for good.
+  if (!isConnected()) return;
 
   socket.data.authenticated = true;
   socket.data.deviceId = message.deviceId;
@@ -688,7 +798,7 @@ async function authenticate(
     relayProof: clientChallenge !== undefined,
     sealed: sessionFeatures.includes("sealed_control"),
   });
-  send(socket, {
+  send(logger, socket, {
     v: 1,
     kind: "auth_ok",
     health,
@@ -709,8 +819,11 @@ async function authenticate(
       "relay_to_phone",
     );
   }
+  // Read only now: a payload published during the check reached the devices
+  // that were connected then, which did not include this one.
+  const currentPayload = latestPayload();
   if (currentPayload) {
-    send(socket, { v: 1, kind: "payload", frame: currentPayload });
+    send(logger, socket, { v: 1, kind: "payload", frame: currentPayload });
     logger.info("payload_broadcast", {
       nonce: currentPayload.nonce,
       frameTs: currentPayload.ts,
@@ -764,15 +877,43 @@ function healthSnapshot(
   };
 }
 
-function broadcast(devices: Set<RelaySocket>, publisher: unknown, message: RelayMessage): number {
+function broadcast(
+  logger: Logger,
+  devices: Set<RelaySocket>,
+  publisher: unknown,
+  message: RelayMessage,
+): number {
   let recipients = 0;
   for (const device of devices) {
     if (device !== publisher && device.data.authenticated) {
-      send(device, message);
+      send(logger, device, message);
       recipients += 1;
     }
   }
   return recipients;
+}
+
+/** Payload frames are the same bytes for every device, so they are encoded once. */
+function broadcastPayload(
+  logger: Logger,
+  devices: Set<RelaySocket>,
+  publisher: unknown,
+  frame: PayloadFrame,
+): number {
+  const recipients = [...devices].filter(
+    (device) => device !== publisher && device.data.authenticated,
+  );
+  if (recipients.length === 0) return 0;
+  const text = JSON.stringify({ v: 1, kind: "payload", frame } satisfies RelayMessage);
+  for (const device of recipients) {
+    if (device.getBufferedAmount() > payloadBacklogBytes) {
+      device.data.waitingPayload = text;
+    } else {
+      device.data.waitingPayload = undefined;
+      deliver(logger, device, text);
+    }
+  }
+  return recipients.length;
 }
 
 function publisherIdentity(source: unknown): Record<string, unknown> {
@@ -802,7 +943,7 @@ async function answerBrowse(
   const raw = message as Record<string, unknown>;
   const requestId = typeof raw.requestId === "string" ? raw.requestId : "";
   const reply = (answer: BrowseAnswer) =>
-    send(socket, { v: 1, kind: "browse_result", requestId, ...answer });
+    send(logger, socket, { v: 1, kind: "browse_result", requestId, ...answer });
   // Listings name the laptop's files, so they travel sealed or not at all.
   if (!socket.data.sealer) {
     reply({ ok: false, code: "seal_required", message: "Update Vidyut on the phone to browse the laptop." });
@@ -839,12 +980,13 @@ async function answerBrowse(
 }
 
 function answerScreenStart(
+  logger: Logger,
   socket: RelaySocket,
   message: unknown,
   screen: ScreenMirror | undefined,
 ): void {
   const fail = (code: string, text: string) =>
-    send(socket, { v: 1, kind: "screen_failed", code, message: text });
+    send(logger, socket, { v: 1, kind: "screen_failed", code, message: text });
   // The reply carries the stream key, so it travels sealed or not at all.
   if (!socket.data.sealer) {
     fail("seal_required", "Update Vidyut on the phone to mirror its screen.");
@@ -860,7 +1002,7 @@ function answerScreenStart(
   }
   const answer = screen.start(socket.data.deviceId ?? "unknown", message.width, message.height);
   if (answer.ok) {
-    send(socket, { v: 1, kind: "screen_ready", streamId: answer.streamId, key: answer.key });
+    send(logger, socket, { v: 1, kind: "screen_ready", streamId: answer.streamId, key: answer.key });
   } else {
     fail(answer.code, answer.message);
   }
@@ -872,9 +1014,24 @@ function transferIdOf(message: TransferControlMessage): string {
     : message.transferId;
 }
 
-function send(socket: RelaySocket, message: RelayMessage): void {
+function send(logger: Logger, socket: RelaySocket, message: RelayMessage): void {
   const sealer = socket.data.sealer;
-  socket.send(JSON.stringify(sealer && !travelsUnsealed(message) ? sealer.seal(message) : message));
+  deliver(logger, socket, JSON.stringify(sealer && !travelsUnsealed(message) ? sealer.seal(message) : message));
+}
+
+/**
+ * Bun answers 0 when it threw the message away. On an open socket that means
+ * the device stopped reading long ago; it has missed something it will never
+ * be sent again, so end the connection and let it reconnect and catch up.
+ */
+function deliver(logger: Logger, socket: RelaySocket, text: string): void {
+  if (socket.send(text) !== 0 || socket.readyState !== WebSocket.OPEN) return;
+  logger.warn("send_dropped", {
+    connId: socket.data.connId,
+    deviceId: socket.data.deviceId,
+    bufferedBytes: socket.getBufferedAmount(),
+  });
+  socket.terminate();
 }
 
 function sendError(logger: Logger, socket: RelaySocket, code: string, message: string): void {
@@ -883,7 +1040,7 @@ function sendError(logger: Logger, socket: RelaySocket, code: string, message: s
     deviceId: socket.data.deviceId,
     code,
   });
-  send(socket, { v: 1, kind: "error", code, message });
+  send(logger, socket, { v: 1, kind: "error", code, message });
 }
 
 function parseMessage(rawMessage: string | Buffer): RelayMessage | undefined {

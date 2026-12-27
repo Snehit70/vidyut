@@ -64,13 +64,18 @@ describe("Wayland clipboard adapter", () => {
     const runner = new FakeRunner();
     const jpeg = new Uint8Array([0xff, 0xd8, 0xff]);
     const png = new Uint8Array([137, 80, 78, 71]);
-    runner.outputs.set("magick - png:-", png);
+    runner.outputs.set("magick - -quality 11 png:-", png);
     const clipboard = createWaylandClipboardAdapter(runner);
 
     await clipboard.write({ type: "image", mime: "image/jpeg", data: jpeg });
 
     expect(runner.calls).toEqual([
-      { command: "magick", args: ["-", "png:-"], input: jpeg },
+      {
+        command: "magick",
+        args: ["-", "-quality", "11", "png:-"],
+        input: jpeg,
+        options: { timeoutMs: 30_000 },
+      },
       {
         command: "wl-copy",
         args: ["--type", "image/png"],
@@ -78,6 +83,36 @@ describe("Wayland clipboard adapter", () => {
         options: { detachOutput: true },
       },
     ]);
+  });
+
+  test("a conversion in progress neither delays reads nor overwrites what replaced it", async () => {
+    const runner = new FakeRunner();
+    let finishConversion = () => {};
+    const converting = new Promise<void>((resolve) => {
+      finishConversion = resolve;
+    });
+    const run = runner.run.bind(runner);
+    runner.run = async (command, args, input, options) => {
+      const result = await run(command, args, input, options);
+      if (command === "magick") await converting;
+      return result;
+    };
+    runner.outputs.set("wl-paste --list-types", new TextEncoder().encode("text/plain\n"));
+    runner.outputs.set("wl-paste --type text/plain -n", new TextEncoder().encode("newer copy"));
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    let current = true;
+    const write = clipboard.write(
+      { type: "image", mime: "image/jpeg", data: new Uint8Array([0xff, 0xd8, 0xff]) },
+      () => current,
+    );
+    const read = await clipboard.read();
+    expect(new TextDecoder().decode(read?.data)).toBe("newer copy");
+
+    current = false;
+    finishConversion();
+    await write;
+    expect(runner.calls.some((call) => call.command === "wl-copy")).toBe(false);
   });
 
   test("writes PNG images directly without re-encoding", async () => {
@@ -100,7 +135,7 @@ describe("Wayland clipboard adapter", () => {
   test("falls back to the original bytes when re-encoding fails", async () => {
     const runner = new FakeRunner();
     const jpeg = new Uint8Array([0xff, 0xd8, 0xff]);
-    runner.exitCodes.set("magick - png:-", 1);
+    runner.exitCodes.set("magick - -quality 11 png:-", 1);
     const clipboard = createWaylandClipboardAdapter(runner);
 
     await clipboard.write({ type: "image", mime: "image/jpeg", data: jpeg });

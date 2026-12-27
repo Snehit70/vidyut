@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -109,10 +109,52 @@ function normalizeConfig(config: Partial<RelayConfig>): RelayConfig {
   };
 }
 
+/**
+ * Replaces the file in one step. It holds the pairing secret, and a relay that
+ * finds half a file does not start.
+ */
 export async function writeRelayConfig(path: string, config: RelayConfig): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
-  await chmod(path, 0o600);
+  // A config kept in a dotfiles repo is a symlink, and must stay one.
+  const target = await realpath(path).catch(() => path);
+  const temporaryPath = `${target}.${crypto.randomUUID()}.tmp`;
+  try {
+    const file = await open(temporaryPath, "wx", 0o600);
+    try {
+      await file.writeFile(`${JSON.stringify(config, null, 2)}\n`);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(temporaryPath, target);
+  } catch (error) {
+    await unlink(temporaryPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * The config while the relay runs. Changes are written one at a time, each on
+ * top of the last, and take effect only once they are on disk. A folder change
+ * written beside a secret rotation could otherwise put the old secret back,
+ * which unpairs every phone at the next start.
+ */
+export class RelayConfigFile {
+  #tail: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly path: string,
+    readonly current: RelayConfig,
+  ) {}
+
+  update(change: Partial<RelayConfig>): Promise<void> {
+    const written = this.#tail.then(async () => {
+      await writeRelayConfig(this.path, { ...this.current, ...change });
+      Object.assign(this.current, change);
+    });
+    this.#tail = written.catch(() => undefined);
+    return written;
+  }
 }
 
 function isLogLevel(value: unknown): value is LogLevel {

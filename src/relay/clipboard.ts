@@ -37,8 +37,11 @@ export interface RunOptions {
   timeoutMs?: number;
 }
 
-/** Default bound for wl-paste / wl-copy / magick. A stuck owner must not hang the relay. */
+/** Default bound for wl-paste / wl-copy. A stuck owner must not hang the relay. */
 export const defaultClipboardProcessTimeoutMs = 5_000;
+
+/** A 12 MP photo takes seconds to convert on a busy laptop, and holds nothing up. */
+const imageConversionTimeoutMs = 30_000;
 
 export interface ProcessRunner {
   run(command: string, args: string[], input?: Uint8Array, options?: RunOptions): Promise<ProcessResult>;
@@ -56,8 +59,12 @@ export interface ClipboardAdapter {
    * Resolves with what actually reached the clipboard when that differs from
    * the input (an image re-encoded to PNG), so echo suppression can recognise
    * the change the write itself provokes.
+   *
+   * `isCurrent` is asked last, right before the clipboard is taken: a payload
+   * that was replaced while it was converted or queued must not land on top of
+   * the newer one.
    */
-  write(payload: ClipboardPayload): Promise<ClipboardPayload | void>;
+  write(payload: ClipboardPayload, isCurrent?: () => boolean): Promise<ClipboardPayload | void>;
   watch(
     onChange: () => void | Promise<void>,
     onReady?: () => void,
@@ -87,8 +94,13 @@ export function createWaylandClipboardAdapter(runner: ProcessRunner = new BunPro
     async read() {
       return exclusive(() => readClipboard(runner));
     },
-    async write(payload) {
-      return exclusive(() => writeClipboard(runner, payload));
+    async write(payload, isCurrent = () => true) {
+      // The conversion talks to no compositor, so it stays out of the queue:
+      // a copy made on the laptop meanwhile is still read at once.
+      const image = await normalizeImageToPng(runner, payload);
+      return exclusive(async () =>
+        isCurrent() ? writeClipboard(runner, { type: payload.type, ...image }) : undefined,
+      );
     },
     watch(onChange, onReady, onFailure) {
       // wl-paste --watch fires once immediately for the selection that already
@@ -165,7 +177,7 @@ async function writeClipboard(
   runner: ProcessRunner,
   payload: ClipboardPayload,
 ): Promise<ClipboardPayload> {
-  const { mime, data } = await normalizeImageToPng(runner, payload);
+  const { type, mime, data } = payload;
   // Without detachOutput this blocks until the NEXT clipboard change —
   // and everything downstream of the write (the ack to the sender, the
   // e2eMs measurement) stalls with it.
@@ -173,7 +185,7 @@ async function writeClipboard(
     detachOutput: true,
   });
   ensureProcessOk(result, `wl-copy --type ${mime}`);
-  return { type: payload.type, mime, data };
+  return { type, mime, data };
 }
 
 /**
@@ -182,6 +194,11 @@ async function writeClipboard(
  * silently refuse. Re-encode through ImageMagick — it sniffs the real format
  * from the bytes — and offer PNG instead. Any failure (magick not installed,
  * corrupt data) falls back to writing the original bytes untouched.
+ *
+ * `-quality 11` is zlib level 1 with the Sub filter. The PNG only ever lives in
+ * this laptop's clipboard, so a few MB more is nothing, and the default level
+ * took a 12 MP photo past the process timeout, which put the unpasteable JPEG
+ * on the clipboard.
  */
 async function normalizeImageToPng(
   runner: ProcessRunner,
@@ -191,7 +208,9 @@ async function normalizeImageToPng(
     return { mime: payload.mime, data: payload.data };
   }
   try {
-    const converted = await runner.run("magick", ["-", "png:-"], payload.data);
+    const converted = await runner.run("magick", ["-", "-quality", "11", "png:-"], payload.data, {
+      timeoutMs: imageConversionTimeoutMs,
+    });
     if (converted.exitCode === 0 && converted.stdout.length > 0) {
       return { mime: "image/png", data: converted.stdout };
     }

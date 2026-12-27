@@ -344,8 +344,20 @@ function isPayloadAlternative(value: unknown): value is PayloadAlternative {
 }
 
 export function encodedPayloadBytes(frame: PayloadFrame): number {
-  const main = Buffer.from(frame.payload, "base64").byteLength;
-  return frame.alt ? main + Buffer.from(frame.alt.payload, "base64").byteLength : main;
+  const main = base64Bytes(frame.payload);
+  return frame.alt ? main + base64Bytes(frame.alt.payload) : main;
+}
+
+/**
+ * The decoded size, from the length alone. Every publish, log line and status
+ * read asks for it, and decoding a 25 MB payload to count it costs more than
+ * sending it.
+ */
+function base64Bytes(value: string): number {
+  let length = value.length;
+  if (value.endsWith("==")) length -= 2;
+  else if (value.endsWith("=")) length -= 1;
+  return Math.floor((length * 3) / 4);
 }
 
 const idPattern = /^[A-Za-z0-9_-]{16,128}$/;

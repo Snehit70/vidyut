@@ -1,3 +1,4 @@
+import type { EventEmitter } from "node:events";
 import multicastDns from "multicast-dns";
 
 export interface MdnsQuestion {
@@ -22,31 +23,49 @@ interface MdnsAdvertisementOptions {
   instanceName: string;
   hostName: string;
   port: number;
-  addresses: string[];
+  /** A function is asked for every answer, because a laptop changes networks. */
+  addresses: string[] | (() => string[]);
+  /** mDNS could not run. The phone can still pair by QR or typed address. */
+  onError?: (error: Error) => void;
 }
 
 const serviceName = "_vidyut._tcp.local";
 
 export function startMdnsAdvertisement(options: MdnsAdvertisementOptions): () => void {
-  const responder = options.responder ?? (multicastDns() as MdnsResponder);
-  const records = createServiceRecords(options);
-  const answerableNames = new Set(records.map((record) => record.name));
+  const announce = () => responder.respond(createServiceRecords(options));
+  const responder = options.responder ?? createResponder(announce, options.onError);
+  const answerableNames = new Set([
+    ...createServiceRecords(options).map((record) => record.name),
+    hostRecordName(options),
+  ]);
 
   responder.on("query", (query) => {
-    if (query.questions.some((question) => answerableNames.has(question.name))) {
-      responder.respond(records);
-    }
+    if (query.questions.some((question) => answerableNames.has(question.name))) announce();
   });
-  responder.respond(records);
+  announce();
 
   return () => {
     responder.destroy();
   };
 }
 
+function createResponder(onNewAddress: () => void, onError?: (error: Error) => void): MdnsResponder {
+  const responder = multicastDns() as MdnsResponder & EventEmitter;
+  // Without a listener, a port 5353 that is taken would throw and end the relay.
+  responder.on("error", (error: Error) => onError?.(error));
+  // Emitted when the library joins the group on an address it had not seen.
+  responder.on("networkInterface", onNewAddress);
+  return responder;
+}
+
+function hostRecordName(options: MdnsAdvertisementOptions): string {
+  return `${options.hostName}.local`;
+}
+
 function createServiceRecords(options: MdnsAdvertisementOptions): MdnsRecord[] {
   const instanceServiceName = `${options.instanceName}.${serviceName}`;
-  const target = `${options.hostName}.local`;
+  const target = hostRecordName(options);
+  const addresses = typeof options.addresses === "function" ? options.addresses() : options.addresses;
   return [
     { name: serviceName, type: "PTR", ttl: 120, data: instanceServiceName },
     {
@@ -61,6 +80,6 @@ function createServiceRecords(options: MdnsAdvertisementOptions): MdnsRecord[] {
       ttl: 120,
       data: ["v=1", "service=vidyut"],
     },
-    ...options.addresses.map((address): MdnsRecord => ({ name: target, type: "A", ttl: 120, data: address })),
+    ...addresses.map((address): MdnsRecord => ({ name: target, type: "A", ttl: 120, data: address })),
   ];
 }

@@ -12,6 +12,7 @@
     "allow-stop-relay",
     "allow-pick-and-send-files",
     "allow-open-releases",
-    "allow-relay-ui"
+    "allow-relay-ui",
+    "allow-quit-shell"
   ]
 }

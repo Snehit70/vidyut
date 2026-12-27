@@ -43,102 +43,153 @@ interface ClipboardSyncOptions {
   openLink?: (url: string) => Promise<void>;
   /** While true, copies here are not published and payloads are not written. */
   isPaused?: () => boolean;
+  /** Wait before the first restart of a watcher that died; doubles up to a minute. */
+  watchRestartMs?: number;
 }
 
 // Long enough for wl-paste --watch to report the write it just saw, short
 // enough that a deliberate re-copy of the same text a little later publishes.
 const echoWindowMs = 5_000;
 
+const defaultWatchRestartMs = 1_000;
+const maxWatchRestartMs = 60_000;
+
+/** What one incoming write put, or is about to put, on the clipboard. */
+interface IncomingWrite {
+  digests: Set<string>;
+  /** When the write landed; undefined while it is still on its way. */
+  landedAt?: number;
+}
+
 export function startClipboardSync(options: ClipboardSyncOptions): () => void {
   const logger = options.logger ?? noopLogger;
-  // What the last incoming write put on the clipboard. A change whose content
-  // matches it is that write echoing back, not the user copying. Matching on
-  // content (not a "skip the next change" flag) means a write that never fires
-  // the watcher cannot swallow the user's next real copy.
-  let lastIncoming: { digests: Set<string>; at: number } | undefined;
+  // What recent incoming writes put on the clipboard, oldest first. A change
+  // whose content matches one is that write echoing back, not the user copying.
+  // Matching on content (not a "skip the next change" flag) means a write that
+  // never fires the watcher cannot swallow the user's next real copy.
+  let incoming: IncomingWrite[] = [];
 
-  const stopWatching = options.clipboard.watch(
-    async () => {
-      if (options.isPaused?.()) {
-        logger.info("clipboard_skipped_paused", { direction: "publish" });
-        return;
-      }
-      try {
-        const payload = await options.clipboard.read();
-        if (!payload) return;
-        if (
-          lastIncoming &&
-          lastIncoming.digests.has(contentDigest(payload.data)) &&
-          options.now() - lastIncoming.at <= echoWindowMs
-        ) {
-          lastIncoming = undefined;
-          return;
-        }
+  function isEcho(data: Uint8Array): boolean {
+    incoming = incoming.filter(
+      (write) => write.landedAt === undefined || options.now() - write.landedAt <= echoWindowMs,
+    );
+    if (incoming.length === 0) return false;
+    const digest = contentDigest(data);
+    const index = incoming.map((write) => write.digests.has(digest)).lastIndexOf(true);
+    if (index === -1) {
+      // The user's own copy. It replaced everything that had landed, so
+      // copying one of those again is deliberate.
+      incoming = incoming.filter((write) => write.landedAt === undefined);
+      return false;
+    }
+    // Two payloads in quick succession fire the watcher twice, and both reads
+    // can already see the second, so the newest write stays recognisable for
+    // the whole window. An older one has had its echo.
+    incoming = incoming.slice(Math.min(index + 1, incoming.length - 1));
+    return true;
+  }
 
-        const secret = pairingSecretValue(options.pairingSecret);
-        const frame = await encryptPayload(
-          {
-            type: payload.type,
-            mime: payload.mime,
-            origin: options.origin,
-            ts: options.now(),
-          },
-          payload.data,
+  let stopped = false;
+  let stopWatcher = () => {};
+  let restartTimer: ReturnType<typeof setTimeout> | undefined;
+  let restartDelayMs = options.watchRestartMs ?? defaultWatchRestartMs;
+  let watchingSince = 0;
+
+  const startWatching = () => {
+    watchingSince = options.now();
+    try {
+      stopWatcher = options.clipboard.watch(onClipboardChange, onWatchReady, onWatchFailure);
+    } catch (error) {
+      // wl-paste is not installed, for one. The relay still moves files.
+      onWatchFailure(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+
+  async function onClipboardChange() {
+    if (options.isPaused?.()) {
+      logger.info("clipboard_skipped_paused", { direction: "publish" });
+      return;
+    }
+    try {
+      const payload = await options.clipboard.read();
+      if (!payload) return;
+      if (isEcho(payload.data)) return;
+
+      const secret = pairingSecretValue(options.pairingSecret);
+      const frame = await encryptPayload(
+        {
+          type: payload.type,
+          mime: payload.mime,
+          origin: options.origin,
+          ts: options.now(),
+        },
+        payload.data,
+        secret,
+      );
+      if (payload.alternative) {
+        frame.alt = await encryptAlternative(
+          frame,
+          payload.alternative.mime,
+          payload.alternative.data,
           secret,
         );
-        if (payload.alternative) {
-          frame.alt = await encryptAlternative(
-            frame,
-            payload.alternative.mime,
-            payload.alternative.data,
-            secret,
-          );
-        }
-        logger.info("clipboard_published", {
+      }
+      logger.info("clipboard_published", {
+        type: frame.type,
+        mime: frame.mime,
+        ...(frame.alt && { alt: frame.alt.mime }),
+        bytes: encodedPayloadBytes(frame),
+        nonce: frame.nonce,
+        frameTs: frame.ts,
+      });
+      const accepted = await options.pool.publish(frame, options.origin);
+      if (!accepted) {
+        logger.warn("payload_stale_dropped", {
+          origin: "local",
           type: frame.type,
           mime: frame.mime,
-          ...(frame.alt && { alt: frame.alt.mime }),
           bytes: encodedPayloadBytes(frame),
           nonce: frame.nonce,
           frameTs: frame.ts,
+          currentTs: options.pool.current?.ts,
         });
-        const accepted = await options.pool.publish(frame, options.origin);
-        if (!accepted) {
-          logger.warn("payload_stale_dropped", {
-            origin: "local",
-            type: frame.type,
-            mime: frame.mime,
-            bytes: encodedPayloadBytes(frame),
-            nonce: frame.nonce,
-            frameTs: frame.ts,
-            currentTs: options.pool.current?.ts,
-          });
-        }
-      } catch (error) {
-        logger.error("clipboard_read_failed", { error: describeError(error) });
       }
-    },
-    () => {
-      const health: ClipboardHealth = { enabled: true, status: "healthy", watcher: "wl-paste --watch" };
-      options.onHealthChange?.(health);
-      logger.info("clipboard_watch_ready", { watcher: health.watcher });
-    },
-    (error) => {
-      const message = describeError(error);
-      const health: ClipboardHealth = {
-        enabled: true,
-        status: "degraded",
-        watcher: "wl-paste --watch",
-        error: message,
-      };
-      options.onHealthChange?.(health);
-      logger.error("clipboard_watch_failed", {
-        watcher: health.watcher,
-        error: message,
-        guidance: clipboardWatchGuidance(message),
-      });
-    },
-  );
+    } catch (error) {
+      logger.error("clipboard_read_failed", { error: describeError(error) });
+    }
+  }
+
+  function onWatchReady() {
+    const health: ClipboardHealth = { enabled: true, status: "healthy", watcher: "wl-paste --watch" };
+    options.onHealthChange?.(health);
+    logger.info("clipboard_watch_ready", { watcher: health.watcher });
+  }
+
+  function onWatchFailure(error: Error) {
+    const message = describeError(error);
+    const health: ClipboardHealth = {
+      enabled: true,
+      status: "degraded",
+      watcher: "wl-paste --watch",
+      error: message,
+    };
+    options.onHealthChange?.(health);
+    logger.error("clipboard_watch_failed", {
+      watcher: health.watcher,
+      error: message,
+      guidance: clipboardWatchGuidance(message),
+    });
+    if (stopped) return;
+    // Without a watcher, copies on the laptop go nowhere until the relay is
+    // restarted by hand. One that keeps dying is retried ever more slowly.
+    if (options.now() - watchingSince > maxWatchRestartMs) {
+      restartDelayMs = options.watchRestartMs ?? defaultWatchRestartMs;
+    }
+    restartTimer = setTimeout(startWatching, restartDelayMs);
+    restartDelayMs = Math.min(restartDelayMs * 2, maxWatchRestartMs);
+  }
+
+  startWatching();
 
   const unsubscribe = options.pool.subscribe((frame, source) => {
     if (source === options.origin || frame.origin === options.origin) return;
@@ -172,20 +223,42 @@ export function startClipboardSync(options: ClipboardSyncOptions): () => void {
       return;
     }
 
+    // A large image takes longer to open and convert than the text copied after
+    // it, so without this the older payload lands last and stays.
+    let superseded = false;
+    const isCurrent = () => {
+      superseded = options.pool.current !== frame;
+      return !superseded;
+    };
+    const logSuperseded = () =>
+      logger.info("clipboard_write_superseded", { nonce: frame.nonce, frameTs: frame.ts });
+    if (!isCurrent()) {
+      logSuperseded();
+      return;
+    }
+
     // Recorded before the write resolves: wl-copy detaches, and the watcher can
     // report the change before this promise settles.
-    const echo = { digests: new Set([contentDigest(data)]), at: options.now() };
-    lastIncoming = echo;
+    const echo: IncomingWrite = { digests: new Set([contentDigest(data)]) };
+    incoming.push(echo);
+    const forget = () => {
+      incoming = incoming.filter((write) => write !== echo);
+    };
     try {
-      const written = await options.clipboard.write({
-        type: frame.type,
-        mime: frame.mime,
-        data,
-      });
+      const written = await options.clipboard.write(
+        { type: frame.type, mime: frame.mime, data },
+        isCurrent,
+      );
+      if (superseded) {
+        forget();
+        logSuperseded();
+        return;
+      }
       // An image re-encoded to PNG reads back as the PNG bytes, not ours.
-      if (written) echo.digests.add(contentDigest(written.data));
+      if (written && written.data !== data) echo.digests.add(contentDigest(written.data));
+      echo.landedAt = options.now();
     } catch (error) {
-      if (lastIncoming === echo) lastIncoming = undefined;
+      forget();
       logger.error("clipboard_write_failed", {
         nonce: frame.nonce,
         frameTs: frame.ts,
@@ -239,7 +312,9 @@ export function startClipboardSync(options: ClipboardSyncOptions): () => void {
   }
 
   return () => {
-    stopWatching();
+    stopped = true;
+    clearTimeout(restartTimer);
+    stopWatcher();
     unsubscribe();
   };
 }
