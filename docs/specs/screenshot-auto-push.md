@@ -51,6 +51,8 @@ for MIUI indexing lag.**
   the event fires, but MIUI's scanner has been observed to publish rows ahead of stable reads
   (research Q1). After the third failure the screenshot is skipped with
   `screenshot_skipped{reason: read_failed}` — the share sheet remains the fallback.
+- **Unfinished files:** a PNG or JPEG without its end marker is read again after the same 300ms,
+  within the same three attempts, until it is complete or has stopped growing.
 - **Size guard before reading:** the event's `sizeBytes` is checked against the cap (§3) so an
   oversized file is never pulled through the channel. `sizeBytes` can be 0/absent while MIUI
   is still indexing; a 0 means read anyway and re-check the actual byte length after.

@@ -221,11 +221,20 @@ class ScreenshotPushController {
     final readStart = _nowMs();
     Uint8List bytes;
     var attempts = 0;
+    int? unfinishedBytes;
     while (true) {
       attempts += 1;
       try {
         bytes = await readImage(event.id).timeout(stepTimeout);
-        break;
+        // MIUI can publish the row while the file is still being written, and
+        // half a picture must not reach the laptop. A phone that adds its own
+        // data after the picture never shows the end marker, so a file that has
+        // stopped growing is taken as it is.
+        final growing =
+            !ImageProbe.isComplete(bytes) && bytes.length != unfinishedBytes;
+        if (!growing || attempts >= readAttempts) break;
+        unfinishedBytes = bytes.length;
+        await Future<void>.delayed(readRetryDelay);
       } on PlatformException catch (error) {
         if ((error.code == 'not-found' || error.code == 'io-error') &&
             attempts < readAttempts) {

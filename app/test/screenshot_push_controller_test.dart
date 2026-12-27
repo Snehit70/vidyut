@@ -123,6 +123,53 @@ void main() {
     expect(harness.logs.join('\n'), contains('attempts=3'));
   });
 
+  test('waits for a screenshot that is still being written', () async {
+    final whole = Uint8List.fromList([
+      0xFF,
+      0xD8,
+      ...List.filled(60, 7),
+      0xFF,
+      0xD9,
+    ]);
+    var calls = 0;
+    var sent = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return calls == 1 ? Uint8List.sublistView(whole, 0, 30) : whole;
+      },
+      persistPreview: ({required id, required bytes, required mime}) async {
+        sent = bytes.length;
+        return null;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    expect(calls, 2);
+    expect(sent, whole.length);
+  });
+
+  test('sends a screenshot with extra data after the picture', () async {
+    final extra = Uint8List.fromList([0xFF, 0xD8, 7, 0xFF, 0xD9, 1, 2, 3]);
+    var calls = 0;
+    final harness = _Harness(
+      readImage: (id) async {
+        calls++;
+        return extra;
+      },
+    );
+    await harness.connect();
+
+    harness.controller.handleEvent(_event(id: 4, detectedAt: 100));
+    await _waitUntil(() => harness.published.length == 1);
+
+    // Read once more to see that it stopped growing, and no further.
+    expect(calls, 2);
+  });
+
   test('skips with read_failed after three failed attempts', () async {
     final harness = _Harness(
       readImage: (id) async => throw PlatformException(code: 'io-error'),
