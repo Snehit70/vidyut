@@ -115,7 +115,7 @@ class ScreenshotObserverPlugin :
 object ScreenshotWatcher {
     private const val DEBOUNCE_MS = 500L
     private const val MAX_DEBOUNCE_MS = 1500L
-    private val QUICK_MS = listOf(20L, 60L, 100L, 150L)
+    private val QUICK_MS = listOf(0L, 20L, 60L, 100L, 150L)
     private const val WINDOW_SECONDS = 30L
     private const val DEDUP_CAPACITY = 64
 

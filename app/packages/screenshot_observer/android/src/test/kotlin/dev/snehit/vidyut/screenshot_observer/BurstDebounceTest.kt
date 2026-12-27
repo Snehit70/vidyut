@@ -7,13 +7,13 @@ import org.junit.Test
 
 class BurstDebounceTest {
     private fun debounce() =
-        BurstDebounce(quietMs = 500, maxWaitMs = 1500, quickMs = listOf(20, 60, 100))
+        BurstDebounce(quietMs = 500, maxWaitMs = 1500, quickMs = listOf(0, 60, 100))
 
     @Test
     fun looksQuicklyAfterAChangeButNotForEveryChange() {
         val debounce = debounce()
 
-        assertEquals(20L, debounce.scheduleQuick())
+        assertEquals(0L, debounce.scheduleQuick())
         assertNull("one is already on its way", debounce.scheduleQuick())
         debounce.onQuickQuery()
 
@@ -25,7 +25,7 @@ class BurstDebounceTest {
         assertNull("a long burst waits for the settled query", debounce.scheduleQuick())
 
         debounce.onQuery()
-        assertEquals(20L, debounce.scheduleQuick())
+        assertEquals(0L, debounce.scheduleQuick())
     }
 
     @Test
