@@ -115,8 +115,7 @@ class ScreenshotObserverPlugin :
 object ScreenshotWatcher {
     private const val DEBOUNCE_MS = 500L
     private const val MAX_DEBOUNCE_MS = 1500L
-    private const val QUICK_MS = 100L
-    private const val QUICK_LIMIT = 3
+    private val QUICK_MS = listOf(20L, 60L, 100L, 150L)
     private const val WINDOW_SECONDS = 30L
     private const val DEDUP_CAPACITY = 64
 
@@ -167,7 +166,7 @@ object ScreenshotWatcher {
         // service came up; there is no catch-up scan on start (spec §4.3).
         startWatermarkSeconds = System.currentTimeMillis() / 1000
         synchronized(seenIds) { seenIds.clear() }
-        val debounce = BurstDebounce(DEBOUNCE_MS, MAX_DEBOUNCE_MS, QUICK_MS, QUICK_LIMIT)
+        val debounce = BurstDebounce(DEBOUNCE_MS, MAX_DEBOUNCE_MS, QUICK_MS)
 
         val thread = HandlerThread("vidyut-screenshot-observer").apply { start() }
         handlerThread = thread
@@ -206,16 +205,7 @@ object ScreenshotWatcher {
         // coalescing) gets a few quick queries and one settled one (spec §4.1).
         // seenIds keeps them from reporting a screenshot twice.
         val now = SystemClock.uptimeMillis()
-        debounce.scheduleQuick()?.let { quickDelay ->
-            handler.postAtTime(
-                {
-                    debounce.onQuickQuery()
-                    tryQuery()
-                },
-                QUICK_TOKEN,
-                now + quickDelay,
-            )
-        }
+        scheduleQuickQuery(handler, debounce)
         val delay = debounce.onChange(now)
         handler.removeCallbacksAndMessages(QUERY_TOKEN)
         handler.postAtTime(
@@ -229,19 +219,34 @@ object ScreenshotWatcher {
         )
     }
 
-    private fun tryQuery() {
-        try {
+    /** Keeps looking, a little later each time, until a screenshot turns up. */
+    private fun scheduleQuickQuery(handler: Handler, debounce: BurstDebounce) {
+        val delay = debounce.scheduleQuick() ?: return
+        handler.postAtTime(
+            {
+                debounce.onQuickQuery()
+                if (!tryQuery()) scheduleQuickQuery(handler, debounce)
+            },
+            QUICK_TOKEN,
+            SystemClock.uptimeMillis() + delay,
+        )
+    }
+
+    /** Whether the query found a new screenshot. */
+    private fun tryQuery(): Boolean {
+        return try {
             runQuery()
         } catch (e: Exception) {
             // The media provider can die or drop the grant at any time.
             // Nothing else catches on this thread, so an exception here would
             // take the whole app down with it.
             emitLog("screenshot query failed: ${e.message ?: e.javaClass.simpleName}")
+            false
         }
     }
 
-    private fun runQuery() {
-        val context = appContext ?: return
+    private fun runQuery(): Boolean {
+        val context = appContext ?: return false
         val windowStart = (System.currentTimeMillis() / 1000) - WINDOW_SECONDS
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
@@ -300,6 +305,7 @@ object ScreenshotWatcher {
                 "rowsInWindow=$rowsInWindow surviving=${fresh.size}",
         )
         for (row in fresh) emitScreenshot(row)
+        return fresh.isNotEmpty()
     }
 
     // AOSP Pictures/Screenshots and MIUI/HyperOS DCIM/Screenshots both leave the
