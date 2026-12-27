@@ -85,7 +85,10 @@ multiple `onChange` calls (pending row insert, then `IS_PENDING` 0 flip). The pi
 
 1. **Debounce:** each `onChange` (re)arms a **500ms** timer on the observer thread; the query runs
    when it fires, and never later than **1.5s** after the burst began, so a steady stream of new
-   images cannot put it off for good. A burst of notifications produces one query.
+   images cannot put it off for good. Up to three quick queries per burst also run **100ms**
+   after a change, because a finished screenshot is usually visible by then; the settled query
+   stays for phones that publish the row late. The seen set (step 4) keeps a row from being
+   reported twice.
 2. **Query** (default query args — on API 29+ these exclude `IS_PENDING=1` rows, so a row only
    becomes visible once the file is fully written; the pending→final flip is what we catch):
    - projection: `_ID`, `DISPLAY_NAME`, `BUCKET_DISPLAY_NAME`, `MIME_TYPE`, `SIZE`,
@@ -93,8 +96,8 @@ multiple `onChange` calls (pending row insert, then `IS_PENDING` 0 flip). The pi
    - selection: `DATE_ADDED >= :windowStart` where `windowStart = now − 30s` — the generous
      insert window from the research (`PhotoManagerNotifyChannel` uses <30s; MIUI indexing lag
      makes a tight window drop events)
-   - sort: `DATE_ADDED DESC`, iterate all rows in the window (a burst can land several
-     screenshots).
+   - sort: `DATE_ADDED ASC, _ID ASC`, iterate all rows in the window (a burst can land several
+     screenshots). Oldest first, because the pipeline keeps the last event it is given.
 3. **Insert classification:** a row is a *new* screenshot iff its `_ID` is not in the seen set
    **and** `DATE_ADDED >= startWatermark`. The watermark is set to *now* at `start()` so a service
    restart never replays a screenshot taken before the service came up; there is no catch-up scan

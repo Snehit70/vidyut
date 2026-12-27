@@ -115,10 +115,13 @@ class ScreenshotObserverPlugin :
 object ScreenshotWatcher {
     private const val DEBOUNCE_MS = 500L
     private const val MAX_DEBOUNCE_MS = 1500L
+    private const val QUICK_MS = 100L
+    private const val QUICK_LIMIT = 3
     private const val WINDOW_SECONDS = 30L
     private const val DEDUP_CAPACITY = 64
 
     private val QUERY_TOKEN = Any()
+    private val QUICK_TOKEN = Any()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sinks = CopyOnWriteArraySet<EventChannel.EventSink>()
@@ -164,7 +167,7 @@ object ScreenshotWatcher {
         // service came up; there is no catch-up scan on start (spec §4.3).
         startWatermarkSeconds = System.currentTimeMillis() / 1000
         synchronized(seenIds) { seenIds.clear() }
-        val debounce = BurstDebounce(DEBOUNCE_MS, MAX_DEBOUNCE_MS)
+        val debounce = BurstDebounce(DEBOUNCE_MS, MAX_DEBOUNCE_MS, QUICK_MS, QUICK_LIMIT)
 
         val thread = HandlerThread("vidyut-screenshot-observer").apply { start() }
         handlerThread = thread
@@ -190,6 +193,7 @@ object ScreenshotWatcher {
         observer = null
         owner = null
         bgHandler?.removeCallbacksAndMessages(QUERY_TOKEN)
+        bgHandler?.removeCallbacksAndMessages(QUICK_TOKEN)
         handlerThread?.quitSafely()
         handlerThread = null
         bgHandler = null
@@ -198,26 +202,42 @@ object ScreenshotWatcher {
 
     private fun onObserverChange(handler: Handler, debounce: BurstDebounce, uri: Uri?) {
         emitLog("screenshot onChange" + (uri?.let { " uri=$it" } ?: ""))
-        // Debounce: a burst of notifications (pending insert, IS_PENDING flip,
-        // MIUI coalescing) collapses into a single query (spec §4.1).
+        // A burst of notifications (pending insert, IS_PENDING flip, MIUI
+        // coalescing) gets a few quick queries and one settled one (spec §4.1).
+        // seenIds keeps them from reporting a screenshot twice.
         val now = SystemClock.uptimeMillis()
+        debounce.scheduleQuick()?.let { quickDelay ->
+            handler.postAtTime(
+                {
+                    debounce.onQuickQuery()
+                    tryQuery()
+                },
+                QUICK_TOKEN,
+                now + quickDelay,
+            )
+        }
         val delay = debounce.onChange(now)
         handler.removeCallbacksAndMessages(QUERY_TOKEN)
         handler.postAtTime(
             {
+                handler.removeCallbacksAndMessages(QUICK_TOKEN)
                 debounce.onQuery()
-                try {
-                    runQuery()
-                } catch (e: Exception) {
-                    // The media provider can die or drop the grant at any time.
-                    // Nothing else catches on this thread, so an exception here
-                    // would take the whole app down with it.
-                    emitLog("screenshot query failed: ${e.message ?: e.javaClass.simpleName}")
-                }
+                tryQuery()
             },
             QUERY_TOKEN,
             now + delay,
         )
+    }
+
+    private fun tryQuery() {
+        try {
+            runQuery()
+        } catch (e: Exception) {
+            // The media provider can die or drop the grant at any time.
+            // Nothing else catches on this thread, so an exception here would
+            // take the whole app down with it.
+            emitLog("screenshot query failed: ${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     private fun runQuery() {
@@ -233,7 +253,10 @@ object ScreenshotWatcher {
         )
         val selection = "${MediaStore.Images.Media.DATE_ADDED} >= ?"
         val selectionArgs = arrayOf(windowStart.toString())
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        // Oldest first: the push pipeline keeps the last one it is given, and
+        // that must be the newest.
+        val sortOrder =
+            "${MediaStore.Images.Media.DATE_ADDED} ASC, ${MediaStore.Images.Media._ID} ASC"
 
         var rowsInWindow = 0
         val fresh = ArrayList<ScreenshotRow>()
