@@ -273,6 +273,48 @@ describe("transfer coordinator", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  test("ignores progress the phone sent before it heard a file stopped", async () => {
+    const queue = await memoryQueue();
+    const coordinator = new TransferCoordinator({
+      queue,
+      destinationDirectory: tmpdir(),
+      maxFileBytes: 1024,
+      availableBytes: async () => 2048,
+      publishControl: () => undefined,
+    });
+    const { transferId, files } = await queue.enqueue({
+      direction: "laptop_to_phone",
+      origin: "laptop",
+      files: [{
+        filename: "report.bin",
+        mime: "application/octet-stream",
+        size: 9,
+        lastModifiedMs: 1_753_689_500_000,
+        sha256: "a".repeat(64),
+        sourcePath: "/tmp/report.bin",
+      }],
+    });
+    const fileId = files[0]!.fileId;
+    await queue.claimNext();
+    const progress = (confirmedOffset: number) =>
+      coordinator.handleControl(
+        { v: 1, kind: "transfer_progress", transferId, fileId, confirmedOffset },
+        "phone",
+      );
+
+    await progress(6);
+    await progress(3);
+    expect(queue.file(transferId, fileId)!.confirmedOffset).toBe(6);
+
+    await queue.cancel(transferId, fileId);
+    await progress(8);
+    await coordinator.handleControl(
+      { v: 1, kind: "transfer_accept", transferId, fileId, confirmedOffset: 8 },
+      "phone",
+    );
+    expect(queue.file(transferId, fileId)).toMatchObject({ status: "cancelled" });
+  });
+
   test("cancelling a whole paused batch drops the partial and its progress", async () => {
     const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-cancel-"));
     const queue = await memoryQueue();

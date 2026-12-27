@@ -205,6 +205,7 @@ export class TransferCoordinator {
         );
         return;
       case "transfer_progress":
+        if (this.isStaleProgress(message.transferId, message.fileId, message.confirmedOffset)) return;
         await this.options.queue.confirmProgress(
           message.transferId,
           message.fileId,
@@ -460,6 +461,15 @@ export class TransferCoordinator {
     return existingBatch ? "existing" : "new";
   }
 
+  /**
+   * Progress the phone sent before it heard that the file stopped, or that its
+   * next download already confirmed. An error would take the phone offline.
+   */
+  private isStaleProgress(transferId: string, fileId: string, confirmedOffset: number): boolean {
+    const file = this.options.queue.file(transferId, fileId);
+    return file !== undefined && (file.status !== "active" || confirmedOffset < file.confirmedOffset);
+  }
+
   private async acceptReceiverOffset(
     transferId: string,
     fileId: string,
@@ -474,6 +484,7 @@ export class TransferCoordinator {
     if (!file) {
       throw new Error("Receiver accepted an unknown laptop transfer.");
     }
+    if (file.status !== "active") return; // It stopped before the phone answered.
     if (confirmedOffset < file.confirmedOffset || confirmedOffset > file.size) {
       throw new RangeError("Receiver offset is outside known progress.");
     }
