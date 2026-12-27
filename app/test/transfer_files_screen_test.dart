@@ -630,6 +630,8 @@ void main() {
           transferId: 'transfer-live.pdf',
         ),
       );
+      // One pump delivers the event, the next draws it.
+      await tester.pump();
       await tester.pump();
 
       expect(find.text('Transfer complete'), findsOneWidget);

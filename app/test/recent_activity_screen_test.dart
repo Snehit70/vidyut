@@ -197,8 +197,11 @@ void main() {
     expect(find.text('1 shared today'), findsOneWidget);
     expect(find.text('Copy text').evaluate().length, lessThan(15));
 
-    var rebuilt = 0;
-    debugOnRebuildDirtyWidget = (_, _) => rebuilt++;
+    // The first frames still have route and focus work to finish.
+    await tester.pumpAndSettle();
+    final rebuilt = <String>[];
+    debugOnRebuildDirtyWidget = (element, _) =>
+        rebuilt.add('${element.widget.runtimeType}');
     try {
       // Rows carry clock times, so passing time changes nothing here.
       await tester.pump(const Duration(seconds: 30));
@@ -206,7 +209,7 @@ void main() {
     } finally {
       debugOnRebuildDirtyWidget = null;
     }
-    expect(rebuilt, 0);
+    expect(rebuilt, isEmpty);
 
     await tester.scrollUntilVisible(find.text('“copy 40”'), 600);
     expect(find.text('“copy 40”'), findsOneWidget);
