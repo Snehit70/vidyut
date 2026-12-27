@@ -43,17 +43,21 @@ export function createImageOffer(
     const input = child.stdin;
 
     const reader = child.stdout.getReader();
-    const timer = setTimeout(() => child.kill("SIGKILL"), readyTimeoutMs);
-    let ready = false;
-    try {
+    const handOver = async () => {
       await writePart(input, image.data);
-      ready = !(await reader.read()).done;
-    } catch {
-      // It died; the compositor may not let it set the clipboard.
-    } finally {
-      clearTimeout(timer);
-      void reader.cancel().catch(() => {});
-    }
+      return !(await reader.read()).done;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Killing it is no substitute for the race: a pipe can outlive the process.
+    const ready = await Promise.race([
+      // A rejection means it died; the compositor may not let it set the clipboard.
+      handOver().catch(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(resolve, readyTimeoutMs, false);
+      }),
+    ]);
+    clearTimeout(timer);
+    void reader.cancel().catch(() => {});
     if (!ready) {
       child.kill("SIGKILL");
       return false;

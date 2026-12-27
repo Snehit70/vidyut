@@ -29,10 +29,12 @@ describe("clipboard helper", () => {
   });
 
   test("reports when the helper is missing, fails or hangs", async () => {
+    const started = performance.now();
     const png = Promise.resolve(undefined);
     expect(await createImageOffer([join(folder, "missing")])(jpeg, png)).toBe(false);
     expect(await createImageOffer(["false"])(jpeg, png)).toBe(false);
-    expect(await createImageOffer(["sh", "-c", "sleep 5"], 50)(jpeg, png)).toBe(false);
+    expect(await createImageOffer(["sh", "-c", "sleep 3; true"], 50)(jpeg, png)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 
   test("prefers the helper installed beside the relay", async () => {
