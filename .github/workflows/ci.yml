@@ -79,6 +79,9 @@ jobs:
       - name: Build desktop shell
         run: cargo build --locked --manifest-path src-tauri/Cargo.toml --release
 
+      - name: Test desktop shell
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --release
+
       - name: Upload desktop shell
         uses: actions/upload-artifact@v4
         with:
@@ -238,6 +241,16 @@ jobs:
       - name: Build debug APK
         working-directory: app
         run: flutter build apk --debug --target-platform android-arm64
+
+      # After the APK build, which generates the Gradle wrapper.
+      - name: Test Android plugins
+        working-directory: app/android
+        run: >-
+          ./gradlew
+          :vidyut_files:testDebugUnitTest
+          :screen_mirror:testDebugUnitTest
+          :clipboard_autosend:testDebugUnitTest
+          :screenshot_observer:testDebugUnitTest
 
       - name: Stop Gradle daemon
         if: github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
