@@ -17,7 +17,7 @@ If the relay is not installed yet, run `bun run install:relay` from the repo roo
 
 On the phone:
 
-- Install the debug APK: `adb install -r app/build/app/outputs/flutter-apk/app-debug.apk` (build with `cd app && flutter build apk --debug`).
+- Install the debug APK: `adb install -r app/build/app/outputs/flutter-apk/app-debug.apk` (build with `cd app && flutter build apk --debug`). It installs beside the released app as **vidyut debug**, with its own pairing, under the ID `dev.snehit.vidyut.vidyut.debug`.
 - MIUI: Settings → Battery → Vidyut → **No restrictions**, so the foreground service survives backgrounding.
 - Phone and laptop on the same WiFi network.
 
