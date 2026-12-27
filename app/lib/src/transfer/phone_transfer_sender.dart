@@ -2185,7 +2185,11 @@ class PhoneTransferSender {
     } else if (_terminalCallbacksSent.add(batch.transferId)) {
       final callback = onBatchTerminal;
       if (callback != null) {
-        unawaited(Future<void>.sync(() => callback(batch)));
+        // The last file finishes just before the batch is marked finished.
+        final finished = _isTerminal(batch.status)
+            ? batch
+            : batch.copyWith(status: _deriveBatchStatus(batch.files));
+        unawaited(Future<void>.sync(() => callback(finished)));
       }
     }
   }
