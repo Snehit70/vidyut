@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import type {
@@ -37,6 +38,10 @@ const defaultMaxPullFiles = 1000;
 const defaultMaxSearchMatches = 300;
 const defaultMaxSearchVisited = 50_000;
 const defaultSearchTimeoutMs = 4000;
+/** File system calls a listing or a search keeps going at once. */
+const readAhead = 16;
+// `localeCompare` with options builds a collator for every comparison.
+const byName = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /**
  * Read-only view of the laptop's shared folders for the phone. Paths from the
@@ -97,40 +102,49 @@ export class LaptopBrowser {
     if (!info.isDirectory()) {
       throw new BrowseError("not_a_folder", "That is not a folder.");
     }
+    const dirents = (await readDir(target)).filter(
+      (dirent) =>
+        isShareableName(dirent.name) &&
+        (dirent.isFile() || dirent.isDirectory()),
+    );
     const entries: BrowseEntry[] = [];
-    let truncated = false;
-    for (const dirent of await readDir(target)) {
-      if (!isShareableName(dirent.name)) continue;
-      if (!dirent.isFile() && !dirent.isDirectory()) continue;
-      if (entries.length >= this.maxEntries) {
-        truncated = true;
-        break;
+    let next = 0;
+    while (next < dirents.length && entries.length < this.maxEntries) {
+      const some = dirents.slice(
+        next,
+        next + Math.min(readAhead, this.maxEntries - entries.length),
+      );
+      next += some.length;
+      const infos = await Promise.all(
+        some.map((dirent) =>
+          stat(join(target, dirent.name)).catch(() => undefined),
+        ),
+      );
+      for (const [index, dirent] of some.entries()) {
+        const entryInfo = infos[index];
+        if (!entryInfo) continue;
+        entries.push(
+          dirent.isDirectory()
+            ? {
+                name: dirent.name,
+                kind: "folder",
+                modifiedMs: Math.trunc(entryInfo.mtimeMs),
+              }
+            : {
+                name: dirent.name,
+                kind: "file",
+                size: entryInfo.size,
+                modifiedMs: Math.trunc(entryInfo.mtimeMs),
+              },
+        );
       }
-      const entryInfo = await stat(join(target, dirent.name)).catch(
-        () => undefined,
-      );
-      if (!entryInfo) continue;
-      entries.push(
-        dirent.isDirectory()
-          ? {
-              name: dirent.name,
-              kind: "folder",
-              modifiedMs: Math.trunc(entryInfo.mtimeMs),
-            }
-          : {
-              name: dirent.name,
-              kind: "file",
-              size: entryInfo.size,
-              modifiedMs: Math.trunc(entryInfo.mtimeMs),
-            },
-      );
     }
     entries.sort(
       (a, b) =>
         (a.kind === b.kind ? 0 : a.kind === "folder" ? -1 : 1) ||
-        a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+        byName.compare(a.name, b.name),
     );
-    return { entries, truncated };
+    return { entries, truncated: next < dirents.length };
   }
 
   /** A picture of one file, or undefined when nothing can draw it. */
@@ -158,7 +172,12 @@ export class LaptopBrowser {
     path = "",
   ): Promise<{ matches: BrowseMatch[]; truncated: boolean }> {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const queue: Array<{ rootId: string; directory: string; segments: string[] }> = [];
+    const queue: Array<{
+      rootId: string;
+      directory: string;
+      segments: string[];
+      listing?: Promise<Dirent[]> | undefined;
+    }> = [];
     if (rootId === undefined) {
       for (const root of await this.roots()) {
         const { target } = await this.resolve(root.id, "");
@@ -180,13 +199,15 @@ export class LaptopBrowser {
     const deadline = Date.now() + this.searchTimeoutMs;
     let visited = 0;
     for (let next = 0; next < queue.length; next++) {
-      const { rootId: root, directory, segments } = queue[next]!;
-      let dirents;
-      try {
-        dirents = await readdir(directory, { withFileTypes: true });
-      } catch {
-        continue;
+      // Later folders are read ahead, but still looked at in order.
+      for (const ahead of queue.slice(next, next + readAhead)) {
+        ahead.listing ??= readdir(ahead.directory, {
+          withFileTypes: true,
+        }).catch(() => []);
       }
+      const { rootId: root, directory, segments, listing } = queue[next]!;
+      const dirents = await listing!;
+      queue[next]!.listing = undefined;
       for (const dirent of dirents) {
         if (!isShareableName(dirent.name)) continue;
         if (!dirent.isFile() && !dirent.isDirectory()) continue;
@@ -397,7 +418,7 @@ function isShareableName(name: string): boolean {
   return (
     name.length > 0 &&
     !name.startsWith(".") &&
-    new TextEncoder().encode(name).byteLength <= 255 &&
+    Buffer.byteLength(name) <= 255 &&
     !/[\u0000-\u001f\u007f\\/]/u.test(name)
   );
 }

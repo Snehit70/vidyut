@@ -1,6 +1,5 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
-const encoder = new TextEncoder();
 const authWindowMs = 5 * 60 * 1000;
 
 export interface TransferHttpAuthHeaders {
@@ -20,7 +19,7 @@ export async function createTransferHttpAuth({
   date?: number;
 }): Promise<TransferHttpAuthHeaders> {
   const dateValue = String(date);
-  const signature = await sign(
+  const signature = sign(
     pairingSecret,
     canonicalRequest(method, pathAndQuery, dateValue),
   );
@@ -49,7 +48,7 @@ export async function verifyTransferHttpAuth({
   }
 
   const url = new URL(request.url);
-  const expected = await sign(
+  const expected = sign(
     pairingSecret,
     canonicalRequest(
       request.method,
@@ -68,20 +67,10 @@ function canonicalRequest(
   return `${method.toUpperCase()}\n${pathAndQuery}\n${date}`;
 }
 
-async function sign(pairingSecret: string, value: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(pairingSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const signature = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    encoder.encode(value),
-  );
-  return Buffer.from(signature).toString("base64url");
+function sign(pairingSecret: string, value: string): string {
+  // createHmac accepts an empty key, which would let anyone sign a request.
+  if (pairingSecret === "") throw new Error("A pairing secret is required.");
+  return createHmac("sha256", pairingSecret).update(value).digest("base64url");
 }
 
 function safeEqual(left: string, right: string): boolean {

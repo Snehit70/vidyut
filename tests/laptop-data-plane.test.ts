@@ -23,7 +23,15 @@ describe("laptop transfer data plane", () => {
     const { queue, batch } = fixture;
     const file = batch.files[0]!;
     await queue.claimNext();
-    const plane = new LaptopTransferDataPlane(secret, queue, 4);
+    const plane = new LaptopTransferDataPlane(
+      secret,
+      queue,
+      4,
+      undefined,
+      undefined,
+      undefined,
+      { confirmWaitMs: 20 },
+    );
 
     const first = await getChunk(plane, batch.transferId, file.fileId, 0);
     expect(first.response.status).toBe(200);
@@ -46,6 +54,107 @@ describe("laptop transfer data plane", () => {
     ).toEqual(new Uint8Array([5, 6]));
 
     await fixture.cleanup();
+  });
+
+  test("holds the phone's early request for the next chunk until it confirms", async () => {
+    const fixture = await createFixture(new Uint8Array([1, 2, 3, 4, 5, 6]));
+    const { queue, batch } = fixture;
+    const file = batch.files[0]!;
+    await queue.claimNext();
+    const plane = new LaptopTransferDataPlane(secret, queue, 4);
+    await getChunk(plane, batch.transferId, file.fileId, 0);
+
+    const early = getChunk(plane, batch.transferId, file.fileId, 4);
+    await Bun.sleep(20);
+    await queue.confirmProgress(batch.transferId, file.fileId, 4);
+
+    const { response } = await early;
+    expect(response.status).toBe(200);
+    expect(await decryptResponse(response, batch.transferId, file.fileId))
+      .toEqual(new Uint8Array([5, 6]));
+    await fixture.cleanup();
+  });
+
+  test("answers a held request at once when its file stops or it skips ahead", async () => {
+    const fixture = await createFixture(new Uint8Array(12));
+    const { queue, batch } = fixture;
+    const file = batch.files[0]!;
+    await queue.claimNext();
+    const plane = new LaptopTransferDataPlane(secret, queue, 4);
+
+    const started = performance.now();
+    const skipped = await getChunk(plane, batch.transferId, file.fileId, 8);
+    expect(skipped.response.status).toBe(409);
+
+    const early = getChunk(plane, batch.transferId, file.fileId, 4);
+    await Bun.sleep(20);
+    await queue.cancel(batch.transferId);
+    expect((await early).response.status).toBe(409);
+    expect(performance.now() - started).toBeLessThan(2_000);
+    await fixture.cleanup();
+  });
+
+  test("announces the real digest of a deferred file whose completion was not saved", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-laptop-unsaved-complete-"));
+    const bytes = new Uint8Array([1, 2, 3]);
+    const digest = await sha256Hex(bytes);
+    let failing = false;
+    const queue = await TransferQueue.open({
+      storage: {
+        async load() {
+          return undefined;
+        },
+        async save(value) {
+          if (failing && value.batches[0]?.files[0]?.status === "completed") {
+            throw new Error("disk full");
+          }
+        },
+      },
+    });
+    const offer = {
+      transferId: "transfer_unsaved_1234",
+      batchId: "batch_unsaved_123456",
+      origin: "phone",
+      direction: "phone_to_laptop" as const,
+      createdAtMs: 1_753_689_600_000,
+      files: [{
+        fileId: "file_unsaved_123456",
+        filename: "report.bin",
+        mime: "application/octet-stream",
+        size: bytes.length,
+        lastModifiedMs: 1_753_689_500_000,
+        sha256: unknownTransferSha256,
+      }],
+    };
+    await queue.acceptOffer(
+      offer,
+      new Map([[offer.files[0]!.fileId, join(dir, "report.bin")]]),
+    );
+    await queue.claimNext();
+    failing = true;
+    const controls: unknown[] = [];
+    const plane = new LaptopTransferDataPlane(
+      secret,
+      queue,
+      4,
+      (message) => controls.push(message),
+    );
+
+    const response = await putChunk(
+      plane,
+      offer.transferId,
+      offer.files[0]!.fileId,
+      0,
+      bytes,
+      digest,
+    );
+
+    expect(response.status).toBe(200);
+    expect(controls.at(-1)).toMatchObject({
+      kind: "transfer_file_complete",
+      sha256: digest,
+    });
+    await rm(dir, { recursive: true, force: true });
   });
 
   test("supports authenticated zero-byte files", async () => {

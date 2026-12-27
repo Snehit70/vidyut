@@ -59,6 +59,7 @@ export class LaptopThumbnailer {
   private readonly made = new Map<string, Thumbnail>();
   private madeBytes = 0;
   private readonly misses = new Set<string>();
+  private readonly making = new Map<string, Promise<Thumbnail | undefined>>();
   private running = 0;
   private readonly waiting: Array<() => void> = [];
 
@@ -86,15 +87,31 @@ export class LaptopThumbnailer {
       return remembered;
     }
     if (this.misses.has(key)) return undefined;
+    // A row that scrolls away and back asks again while its tool still runs.
+    let making = this.making.get(key);
+    if (!making) {
+      making = this.make(key, file, info.mtimeMs, size).finally(() =>
+        this.making.delete(key),
+      );
+      this.making.set(key, making);
+    }
+    return making;
+  }
 
+  private async make(
+    key: string,
+    file: string,
+    mtimeMs: number,
+    size: BrowseThumbSize,
+  ): Promise<Thumbnail | undefined> {
     const limit = size === "small" ? this.maxSmallBytes : this.maxLargeBytes;
     const found =
       size === "small"
-        ? (await this.fromCache(file, info.mtimeMs, smallCaches, limit)) ??
+        ? (await this.fromCache(file, mtimeMs, smallCaches, limit)) ??
           (await this.generate(file, [smallPixels], limit))
-        : (await this.fromCache(file, info.mtimeMs, largeCaches, limit)) ??
+        : (await this.fromCache(file, mtimeMs, largeCaches, limit)) ??
           (await this.generate(file, largePixels, limit)) ??
-          (await this.fromCache(file, info.mtimeMs, smallCaches, limit));
+          (await this.fromCache(file, mtimeMs, smallCaches, limit));
 
     if (found) this.remember(key, found);
     else this.misses.add(key);
@@ -147,12 +164,19 @@ export class LaptopThumbnailer {
   ): Promise<Thumbnail | undefined> {
     const work = await mkdtemp(join(tmpdir(), "vidyut-thumb-"));
     try {
-      const output = join(work, kind === "video" ? "out.jpg" : "out.png");
+      // A JPEG has no transparency to keep, so its picture can be one too: a
+      // photo is several times smaller that way than as a PNG.
+      const jpeg = /\.jpe?g$/i.test(file);
+      const output = join(work, kind === "video" || jpeg ? "out.jpg" : "out.png");
       switch (kind) {
         case "image":
           // [0] is the first frame of an animation. The relay already needs magick.
           await this.run("magick", [
-            `${file}[0]`, "-auto-orient", "-thumbnail", `${pixels}x${pixels}`, "-strip", output,
+            // Lets the JPEG decoder skip detail the thumbnail would throw away.
+            ...(jpeg ? ["-define", `jpeg:size=${pixels * 2}x${pixels * 2}`] : []),
+            `${file}[0]`, "-auto-orient", "-thumbnail", `${pixels}x${pixels}`, "-strip",
+            ...(jpeg ? ["-colorspace", "sRGB", "-quality", "85"] : []),
+            output,
           ]);
           break;
         case "video":

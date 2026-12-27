@@ -272,6 +272,202 @@ describe("durable transfer queue", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  test("keeps a deferred digest across a restart that finishes the file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-deferred-recovery-"));
+    const destination = join(dir, "report.bin");
+    const storage = new JsonTransferQueueStorage(join(dir, "queue.json"));
+    const queue = await TransferQueue.open({ storage });
+    const batch = await queue.enqueue({
+      direction: "phone_to_laptop",
+      origin: "phone",
+      files: [{
+        ...file("report.bin"),
+        sha256: unknownTransferSha256,
+        destinationPath: destination,
+      }],
+    });
+    const { file: claimed } = (await queue.claimNext())!;
+    const partial = partialPathFor(destination, claimed.fileId);
+    await writeFile(partial, new Uint8Array(10));
+    await queue.beginVerification(batch.transferId, claimed.fileId, 10);
+    const digest = "c".repeat(64);
+    await queue.beginFinalization(
+      batch.transferId,
+      claimed.fileId,
+      destination,
+      digest,
+    );
+    await link(partial, destination);
+
+    const restarted = await TransferQueue.open({ storage });
+
+    const recovered = restarted.snapshot().batches[0]!.files[0]!;
+    expect(recovered.status).toBe("completed");
+    expect(recovered.sha256).toBe(digest);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("writes the same text as pretty-printing the whole history", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-queue-format-"));
+    const path = join(dir, "missing", "queue.json");
+    const storage = new JsonTransferQueueStorage(path);
+    await storage.save({ v: 1, batches: [] });
+    expect(await Bun.file(path).text()).toBe(
+      `${JSON.stringify({ v: 1, batches: [] }, null, 2)}\n`,
+    );
+    const queue = await TransferQueue.open({ storage });
+    const tricky = 'a\n  "files": []\n  "batches": [] $& $1.bin';
+    const matches = async () =>
+      expect(await Bun.file(path).text()).toBe(
+        `${JSON.stringify(queue.snapshot(), null, 2)}\n`,
+      );
+    const first = await queue.enqueue({
+      direction: "laptop_to_phone",
+      origin: "laptop",
+      files: [file(tricky), file("beta.bin")],
+    });
+    await matches();
+    const second = await queue.enqueue({
+      direction: "phone_to_laptop",
+      origin: "phone",
+      files: [file("gamma.bin")],
+    });
+    await matches();
+
+    const { transferId } = first;
+    const [one, two] = first.files;
+    await queue.claimNext();
+    queue.noteStage(transferId, one!.fileId, "payload");
+    await queue.associateSourceDevice(transferId, "phone");
+    await matches();
+    await queue.confirmProgress(transferId, one!.fileId, 10, 4);
+    await matches();
+    await queue.beginVerification(transferId, one!.fileId, 10);
+    await queue.beginFinalization(transferId, one!.fileId, "/tmp/other.bin");
+    await matches();
+    await queue.complete(transferId, one!.fileId, one!.sha256);
+    await matches();
+    await queue.fail(transferId, two!.fileId, "source_unavailable");
+    await queue.retry(transferId, two!.fileId);
+    await matches();
+    await queue.setDestinationPath(transferId, two!.fileId, "/tmp/two.bin");
+    await queue.pause(second.transferId);
+    await matches();
+    await queue.resume(second.transferId);
+    await queue.cancel(second.transferId);
+    await matches();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("shares one save between changes made while another is running", async () => {
+    const saved: number[] = [];
+    let release!: () => void;
+    let blocked: Promise<void> | undefined;
+    const queue = await TransferQueue.open({
+      storage: {
+        async load() {
+          return undefined;
+        },
+        async save(value) {
+          const offset = value.batches[0]!.files[0]!.confirmedOffset;
+          await blocked;
+          saved.push(offset);
+        },
+      },
+    });
+    const batch = await queue.enqueue({
+      direction: "laptop_to_phone",
+      origin: "laptop",
+      files: [file("alpha.bin")],
+    });
+    const fileId = batch.files[0]!.fileId;
+    await queue.claimNext();
+    saved.length = 0;
+    blocked = new Promise((resolve) => {
+      release = resolve;
+    });
+
+    const progress = [queue.confirmProgress(batch.transferId, fileId, 1)];
+    await Bun.sleep(0);
+    const settled: number[] = [];
+    for (const offset of [2, 3, 4]) {
+      progress.push(
+        queue.confirmProgress(batch.transferId, fileId, offset).then(() => {
+          // Whoever is told the change is saved must find it saved.
+          expect(saved.at(-1)).toBeGreaterThanOrEqual(offset);
+          settled.push(offset);
+        }),
+      );
+    }
+    await Bun.sleep(5);
+    expect(settled).toEqual([]);
+    release();
+    await Promise.all(progress);
+
+    expect(saved).toEqual([1, 4]);
+  });
+
+  test("reports a failed save to its callers and recovers on the next one", async () => {
+    let failing = false;
+    let persisted = -1;
+    const queue = await TransferQueue.open({
+      storage: {
+        async load() {
+          return undefined;
+        },
+        async save(value) {
+          if (failing) throw new Error("disk full");
+          persisted = value.batches[0]!.files[0]!.confirmedOffset;
+        },
+      },
+    });
+    const batch = await queue.enqueue({
+      direction: "laptop_to_phone",
+      origin: "laptop",
+      files: [file("alpha.bin")],
+    });
+    const fileId = batch.files[0]!.fileId;
+    await queue.claimNext();
+    failing = true;
+    await expect(
+      queue.confirmProgress(batch.transferId, fileId, 1),
+    ).rejects.toThrow("disk full");
+    failing = false;
+    await queue.confirmProgress(batch.transferId, fileId, 2);
+    expect(persisted).toBe(2);
+  });
+
+  test("never edits a saved copy or a returned record", async () => {
+    const saves: Array<{ value: unknown; text: string }> = [];
+    const queue = await TransferQueue.open({
+      storage: {
+        async load() {
+          return undefined;
+        },
+        async save(value) {
+          saves.push({ value, text: JSON.stringify(value) });
+        },
+      },
+    });
+    const batch = await queue.enqueue({
+      direction: "phone_to_laptop",
+      origin: "phone",
+      files: [file("alpha.bin")],
+    });
+    const { transferId } = batch;
+    const fileId = batch.files[0]!.fileId;
+    await queue.claimNext();
+    await queue.markStage(transferId, fileId, "payload");
+    const before = queue.file(transferId, fileId)!;
+    const text = JSON.stringify(before);
+    queue.noteStage(transferId, fileId, "payload", true);
+    await queue.fail(transferId, fileId, "source_unavailable");
+    await queue.retry(transferId, fileId);
+
+    expect(JSON.stringify(before)).toBe(text);
+    for (const save of saves) expect(JSON.stringify(save.value)).toBe(save.text);
+  });
+
   test("continues a batch after one file fails and retries only failures", async () => {
     const queue = await memoryQueue();
     const batch = await queue.enqueue({

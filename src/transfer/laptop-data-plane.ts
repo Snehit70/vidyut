@@ -1,5 +1,6 @@
 import {
   link,
+  lstat,
   mkdir,
   open,
   stat,
@@ -10,6 +11,7 @@ import { basename, dirname, extname, join } from "node:path";
 import {
   decryptTransferChunk,
   encryptTransferChunk,
+  prepareTransferKey,
   sha256Hex,
   type EncryptedTransferChunk,
   type TransferChunkMetadata,
@@ -22,6 +24,7 @@ import type { TransferControlMessage } from "../shared/wire";
 import { isSha256Hex, unknownTransferSha256 } from "../shared/wire";
 import type { TransferFileRecord } from "./transfer-queue";
 import { TransferQueue, transferTimingStage } from "./transfer-queue";
+import { hashFile } from "./file-hash";
 import { TransferHttpDataPlane } from "./http-data-plane";
 import {
   legacyTransferChunkBytes,
@@ -34,6 +37,8 @@ export interface ReceiverProgressPolicy {
   checkpointBytes?: number;
   checkpointIntervalMs?: number;
   publishIntervalMs?: number;
+  /** How long a download request may wait for the chunk before it. */
+  confirmWaitMs?: number;
 }
 
 export class ReceiverProgressSessions {
@@ -98,10 +103,7 @@ export class ReceiverProgressSessions {
     return this.runExclusive(transferId, fileId, async () => {
       const session = this.sessions.get(progressKey(transferId, fileId));
       if (session && session.acceptedOffset > session.durableOffset) {
-        const record = queue
-          .snapshot()
-          .batches.find((batch) => batch.transferId === transferId)
-          ?.files.find((file) => file.fileId === fileId);
+        const record = queue.file(transferId, fileId);
         if (!record?.destinationPath) {
           throw new Error("Cannot checkpoint a transfer without a destination.");
         }
@@ -181,6 +183,9 @@ export class ReceiverProgressSession {
   }
 }
 
+// Shorter than the relay's 10 s idle timeout, which would drop the request.
+const defaultConfirmWaitMs = 5_000;
+
 export class LaptopTransferDataPlane extends TransferHttpDataPlane {
   constructor(
     private readonly chunkPairingSecret: string | PairingSecretRef,
@@ -200,6 +205,11 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
     ),
   ) {
     super(chunkPairingSecret);
+    // The key takes longer to derive than a small file takes to send. Starting
+    // when a file is claimed uses the time the phone needs to answer.
+    queue.onClaim((transferId) =>
+      prepareTransferKey(pairingSecretValue(chunkPairingSecret), transferId),
+    );
   }
 
   protected override async handleAuthenticated(
@@ -234,11 +244,22 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
     if (request.method === "PUT") {
       return this.handleUpload(request, transferId!, fileId!, offset);
     }
-    const record = this.lookup(
-      transferId!,
-      fileId!,
-      "laptop_to_phone",
-    );
+    let record = this.queue.file(transferId!, fileId!, "laptop_to_phone");
+    if (
+      record &&
+      offset > record.confirmedOffset &&
+      offset - record.confirmedOffset <= this.sendChunkBytes(record)
+    ) {
+      // The phone asks for the next chunk while it writes the current one
+      // (ADR 0029), so this request can arrive before that chunk is confirmed.
+      await this.queue.waitForConfirmedOffset(
+        transferId!,
+        fileId!,
+        offset,
+        this.progressOptions.confirmWaitMs ?? defaultConfirmWaitMs,
+      );
+      record = this.queue.file(transferId!, fileId!, "laptop_to_phone");
+    }
     if (!record) {
       return Response.json({ code: "transfer_not_found" }, { status: 404 });
     }
@@ -273,8 +294,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
       }
       source = await open(record.sourcePath, "r");
       const plaintextBytes = Math.min(
-        this.chunkBytes,
-        record.maxChunkBytes ?? legacyTransferChunkBytes,
+        this.sendChunkBytes(record),
         Math.max(0, record.size - offset),
       );
       const plaintext = new Uint8Array(plaintextBytes);
@@ -300,7 +320,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
         plaintext,
         pairingSecretValue(this.chunkPairingSecret),
       );
-      return new Response(toArrayBuffer(chunk.ciphertext), {
+      return new Response(chunk.ciphertext as Uint8Array<ArrayBuffer>, {
         status: 200,
         headers: {
           "content-type": "application/vnd.vidyut.encrypted-chunk",
@@ -333,6 +353,13 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
     } finally {
       await source?.close();
     }
+  }
+
+  private sendChunkBytes(record: TransferFileRecord): number {
+    return Math.min(
+      this.chunkBytes,
+      record.maxChunkBytes ?? legacyTransferChunkBytes,
+    );
   }
 
   private async handleLocalEnqueue(
@@ -385,11 +412,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
       transferId,
       fileId,
       async () => {
-        const record = this.lookup(
-          transferId,
-          fileId,
-          "phone_to_laptop",
-        );
+        const record = this.queue.file(transferId, fileId, "phone_to_laptop");
         if (!record) {
           return Response.json({ code: "transfer_not_found" }, { status: 404 });
         }
@@ -473,7 +496,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
     }
 
     const partialPath = partialPathFor(record.destinationPath, fileId);
-    await mkdir(dirname(partialPath), { recursive: true });
+    if (offset === 0) await mkdir(dirname(partialPath), { recursive: true });
     let destination;
     try {
       destination = await open(partialPath, offset === 0 ? "w+" : "r+");
@@ -522,14 +545,14 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
       progress.shouldCheckpoint(confirmedOffset, now);
     try {
       if (firstPayloadStarted) {
-        await this.queue.markStage(
+        this.queue.noteStage(
           transferId,
           fileId,
           transferTimingStage.firstPayloadByte,
         );
       }
       if (lastPayloadStarted) {
-        await this.queue.markStage(
+        this.queue.noteStage(
           transferId,
           fileId,
           transferTimingStage.lastPayloadByte,
@@ -555,7 +578,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
     }
 
     if (firstPayloadStarted) {
-      await this.queue.markStage(
+      this.queue.noteStage(
         transferId,
         fileId,
         transferTimingStage.firstPayloadByte,
@@ -563,7 +586,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
       );
     }
     if (lastPayloadStarted) {
-      await this.queue.markStage(
+      this.queue.noteStage(
         transferId,
         fileId,
         transferTimingStage.lastPayloadByte,
@@ -618,7 +641,7 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
       const expectedSha256 = deferred ? claimedSha256 : record.sha256;
       let verifiedSha256: string;
       try {
-        verifiedSha256 = await hashFile(partialPath);
+        verifiedSha256 = await hashFile(partialPath, record.size);
         if (verifiedSha256 !== expectedSha256) {
           await unlink(partialPath).catch(() => undefined);
           await this.queue.fail(transferId, fileId, "hash_mismatch");
@@ -637,7 +660,12 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
           partialPath,
           record.destinationPath,
           (candidate) =>
-            this.queue.beginFinalization(transferId, fileId, candidate),
+            this.queue.beginFinalization(
+              transferId,
+              fileId,
+              candidate,
+              verifiedSha256,
+            ),
         );
         await this.queue.complete(transferId, fileId, verifiedSha256);
         await unlink(partialPath).catch(() => undefined);
@@ -646,14 +674,15 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
           await utimes(finalizedPath, modified, modified).catch(() => undefined);
         }
       } catch {
-        const current = this.lookup(transferId, fileId, "phone_to_laptop");
+        const current = this.queue.file(transferId, fileId, "phone_to_laptop");
         if (current?.status === "completed") {
           this.publishControl({
             v: 1,
             kind: "transfer_file_complete",
             transferId,
             fileId,
-            sha256: record.sha256,
+            // The offer's digest is a placeholder when the phone deferred it.
+            sha256: current.sha256,
           });
           this.progressSessions.clear(transferId, fileId);
           await this.onFileTerminal();
@@ -701,18 +730,6 @@ export class LaptopTransferDataPlane extends TransferHttpDataPlane {
       complete: confirmedOffset === record.size,
     });
   }
-
-  private lookup(
-    transferId: string,
-    fileId: string,
-    direction: "laptop_to_phone" | "phone_to_laptop",
-  ): TransferFileRecord | undefined {
-    const batch = this.queue
-      .snapshot()
-      .batches.find((candidate) => candidate.transferId === transferId);
-    if (!batch || batch.direction !== direction) return undefined;
-    return batch.files.find((candidate) => candidate.fileId === fileId);
-  }
 }
 
 function parseOffset(value: string | null): number | undefined {
@@ -731,14 +748,6 @@ function parseNonNegativeInteger(value: string | null): number | undefined {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-async function hashFile(path: string): Promise<string> {
-  const hasher = new Bun.CryptoHasher("sha256");
-  for await (const chunk of Bun.file(path).stream()) {
-    hasher.update(chunk);
-  }
-  return hasher.digest("hex");
-}
-
 async function finalizeWithoutOverwrite(
   partialPath: string,
   requestedPath: string,
@@ -752,6 +761,9 @@ async function finalizeWithoutOverwrite(
       suffix === 0
         ? requestedPath
         : join(parent, `${stem} (${suffix})${extension}`);
+    // Every candidate offered to beforeLink is saved, so skip the taken ones
+    // first. The link below still decides.
+    if (await exists(candidate)) continue;
     await beforeLink(candidate);
     try {
       await link(partialPath, candidate);
@@ -771,6 +783,15 @@ async function finalizeWithoutOverwrite(
   throw new Error("Could not resolve a collision-free destination.");
 }
 
+async function exists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function unlinkFinalizedLink(
   partialPath: string,
   finalizedPath: string,
@@ -786,10 +807,4 @@ async function unlinkFinalizedLink(
   } catch {
     // A missing or unrelated destination must never be removed.
   }
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const buffer = new ArrayBuffer(bytes.byteLength);
-  new Uint8Array(buffer).set(bytes);
-  return buffer;
 }
