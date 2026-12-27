@@ -80,7 +80,9 @@ class LaptopTelemetry {
     return LaptopTelemetry(
       ts: ts,
       batteryPercent: number(map['batteryPercent']),
-      batteryState: map['batteryState'] is String ? map['batteryState'] as String : null,
+      batteryState: map['batteryState'] is String
+          ? map['batteryState'] as String
+          : null,
       memoryUsedBytes: integer(map['memoryUsedBytes']),
       memoryTotalBytes: integer(map['memoryTotalBytes']),
       storageUsedBytes: integer(map['storageUsedBytes']),
@@ -341,6 +343,9 @@ bool isRelativeFolder(Object? value) {
       );
 }
 
+/// The laptop refuses an offer with more files than this.
+const maxOfferFiles = 100;
+
 class TransferOffer {
   const TransferOffer({
     required this.transferId,
@@ -373,9 +378,11 @@ class TransferOffer {
     }
     final json = value.cast<Object?, Object?>();
     final rawFiles = json['files'];
-    if (rawFiles is! List || rawFiles.isEmpty || rawFiles.length > 100) {
+    if (rawFiles is! List ||
+        rawFiles.isEmpty ||
+        rawFiles.length > maxOfferFiles) {
       throw const FormatException(
-        'files must contain between 1 and 100 items.',
+        'files must contain between 1 and $maxOfferFiles items.',
       );
     }
     final files = rawFiles.map(TransferFileOffer.fromJson).toList();

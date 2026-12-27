@@ -10,6 +10,7 @@ import '../pairing/pairing_repository.dart';
 import '../shared/relay_connection.dart';
 import '../shared/transfer_crypto.dart';
 import '../shared/transfer_http_auth.dart';
+import '../shared/wire.dart';
 import 'phone_transfer_hasher.dart';
 import 'transfer_chunk_policy.dart';
 import 'transfer_history.dart';
@@ -354,6 +355,17 @@ class PhoneTransferSender {
     } finally {
       _resumeRun = null;
     }
+  }
+
+  /// Queues any number of files, split into batches the laptop accepts. They
+  /// are sent one after another, in order.
+  Future<List<PhoneTransferBatch>> enqueueAll(
+    List<PhoneTransferSource> sources,
+  ) async {
+    return [
+      for (var start = 0; start < sources.length; start += maxOfferFiles)
+        await enqueue(sources.skip(start).take(maxOfferFiles).toList()),
+    ];
   }
 
   Future<PhoneTransferBatch> enqueue(List<PhoneTransferSource> sources) async {

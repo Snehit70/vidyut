@@ -179,7 +179,7 @@ class _TransferFilesScreenState extends State<TransferFilesScreen> {
     if (!mounted || selected.isEmpty || _sending) return;
     setState(() => _sending = true);
     try {
-      await widget.sender.enqueue(
+      await widget.sender.enqueueAll(
         selected
             .map(
               (file) => PhoneTransferSource(

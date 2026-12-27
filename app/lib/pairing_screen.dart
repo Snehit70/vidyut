@@ -716,9 +716,12 @@ class _PairingScreenState extends State<PairingScreen>
           if (mounted) _showSnack('File transfer failed: $result');
           return;
         }
-        final batch = result as PhoneTransferBatch;
-        _debugLog.add('transfer', 'Sent ${batch.files.length} file(s).');
-        if (mounted) _showSnack('Sending ${batch.files.length} file(s)…');
+        final count = (result as List<PhoneTransferBatch>).fold(
+          0,
+          (total, batch) => total + batch.files.length,
+        );
+        _debugLog.add('transfer', 'Sending $count file(s).');
+        if (mounted) _showSnack('Sending $count file(s)…');
       },
       onResult: (payload, result) {
         _debugLog.add('send', result.message, isError: !result.published);

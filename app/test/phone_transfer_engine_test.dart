@@ -98,6 +98,21 @@ void main() {
       expect(laptop.claimedDigests.single, _digest(_content(size)));
     });
 
+    test('more files than one offer holds go out in several', () async {
+      final send = await sender();
+      final sources = [
+        for (var i = 0; i < 101; i++) await source('f$i.bin', 1),
+      ];
+
+      final batches = await send.enqueueAll(sources);
+      expect(batches.map((batch) => batch.files.length), [100, 1]);
+      expect(batches.last.files.single.filename, 'f100.bin');
+
+      final done = await send.waitForTerminal(batches.last.transferId);
+      expect(done.status, PhoneTransferStatus.completed);
+      expect(laptop.received, hasLength(101));
+    });
+
     test('files sent before a failure stay completed', () async {
       final history = TransferHistoryRepository(MemoryTransferHistoryStorage());
       final send = await sender(history: history);

@@ -55,7 +55,7 @@ class ShareIntakeController {
       return;
     }
     try {
-      final result = await sender.enqueue(
+      final batches = await sender.enqueueAll(
         files
             .map(
               (payload) => PhoneTransferSource(
@@ -66,7 +66,7 @@ class ShareIntakeController {
             )
             .toList(),
       );
-      onTransferResult?.call(result);
+      onTransferResult?.call(batches);
     } on Object catch (error) {
       onTransferResult?.call(error, isError: true);
     }
