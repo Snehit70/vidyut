@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:math';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vidyut/src/shared/transfer_crypto.dart';
 
@@ -69,6 +71,33 @@ void main() {
         'ba7816bf8f01cfea414140de5dae2223'
         'b00361a396177a9cb410ff61f20015ad',
       );
+    });
+
+    test('derives the same key bytes as the cryptography package', () async {
+      for (final (password, salt, iterations) in [
+        ('password', 'salt', 1),
+        ('password', 'salt', 4096),
+        ('p' * 64, 's' * 200, 3),
+        ('longer than one hash block ' * 5, '', 7),
+      ]) {
+        final expected =
+            await Pbkdf2(
+              macAlgorithm: Hmac.sha256(),
+              iterations: iterations,
+              bits: 256,
+            ).deriveKey(
+              secretKey: SecretKey(utf8.encode(password)),
+              nonce: utf8.encode(salt),
+            );
+        expect(
+          pbkdf2HmacSha256(
+            password: utf8.encode(password),
+            salt: utf8.encode(salt),
+            iterations: iterations,
+          ),
+          await expected.extractBytes(),
+        );
+      }
     });
   });
 }

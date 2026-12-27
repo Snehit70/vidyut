@@ -41,4 +41,22 @@ void main() {
       TransferChunkPolicy.legacyBytes,
     );
   });
+
+  test('an upload gets time for a slow link and for verification', () {
+    // A megabyte at 256 kbit/s takes 33 seconds.
+    expect(
+      TransferChunkPolicy.uploadTimeout(
+        chunkBytes: 1024 * 1024,
+        verifiedBytes: 0,
+      ),
+      greaterThan(const Duration(seconds: 60)),
+    );
+    expect(
+      TransferChunkPolicy.uploadTimeout(
+        chunkBytes: 1024,
+        verifiedBytes: 4 * 1024 * 1024 * 1024,
+      ),
+      greaterThan(const Duration(seconds: 120)),
+    );
+  });
 }

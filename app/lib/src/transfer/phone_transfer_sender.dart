@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:crypto/crypto.dart' as hashes;
-import 'package:convert/convert.dart';
 import 'package:vidyut_files/vidyut_files.dart';
 
 import '../pairing/pairing_code.dart';
@@ -12,6 +10,7 @@ import '../pairing/pairing_repository.dart';
 import '../shared/relay_connection.dart';
 import '../shared/transfer_crypto.dart';
 import '../shared/transfer_http_auth.dart';
+import 'phone_transfer_hasher.dart';
 import 'transfer_chunk_policy.dart';
 import 'transfer_history.dart';
 
@@ -69,6 +68,10 @@ class PhoneTransferSender {
   final _preparationTokens = <String, _PreparationToken>{};
   final _preparationRuns = <String, Future<void>>{};
   final _cancelledFiles = <String>{};
+
+  /// The newest state of each batch that is being worked on. History only
+  /// holds the durable steps, so it can be behind this.
+  final _liveBatches = <String, PhoneTransferBatch>{};
   final _activeTransferCancellations = <String, _ActiveTransferCancellation>{};
   final _lastPreparationPersist = <String, int>{};
   final _lastPreparationPublish = <String, int>{};
@@ -97,8 +100,34 @@ class PhoneTransferSender {
 
   Future<void> _emitSnapshots() async {
     for (final batch in await history.load()) {
-      if (!_snapshotController.isClosed) _snapshotController.add(batch);
+      if (_snapshotController.isClosed) return;
+      _snapshotController.add(_liveBatches[batch.transferId] ?? batch);
     }
+  }
+
+  Future<PhoneTransferBatch?> _currentBatch(String transferId) async =>
+      _liveBatches[transferId] ?? await history.loadBatch(transferId);
+
+  bool _batchCancelled(String transferId) =>
+      _cancelledFiles.any((key) => key.startsWith('$transferId:'));
+
+  /// Cancelling one file ends the run that owns its batch. A run checks this
+  /// before it writes, so it cannot put back the state a cancel just replaced.
+  void _throwIfCancelled(String transferId) {
+    if (_batchCancelled(transferId)) throw const PreparationCancelled();
+  }
+
+  void _updateLive(PhoneTransferBatch batch) {
+    if (_liveBatches.containsKey(batch.transferId)) {
+      _liveBatches[batch.transferId] = batch;
+    }
+  }
+
+  /// Writes a step of a running batch that must survive a restart.
+  Future<void> _saveRunning(PhoneTransferBatch batch) {
+    _throwIfCancelled(batch.transferId);
+    _liveBatches[batch.transferId] = batch;
+    return history.upsert(batch);
   }
 
   void _registerSendTurn(String transferId) {
@@ -117,60 +146,62 @@ class PhoneTransferSender {
 
   /// Requests cancellation without making the Files screen the owner of the
   /// work. The request is durable before the active preparation is invalidated.
-  Future<void> cancelFile(String transferId, String fileId) async {
-    final batch = (await history.load())
-        .where((item) => item.transferId == transferId)
-        .firstOrNull;
-    if (batch == null) return;
-    final index = batch.files.indexWhere((file) => file.fileId == fileId);
-    if (index < 0) return;
-    final file = batch.files[index];
-    if (_isTerminal(file.status)) return;
-    if (file.status == PhoneTransferStatus.active &&
-        file.preparationPhase == null) {
-      final key = '$transferId:$fileId';
-      final active = _activeTransferCancellations[key];
-      if (active == null) return;
-      final requestedAt = DateTime.now().millisecondsSinceEpoch;
-      final updated = await _replaceFile(
-        batch,
-        index,
-        file.copyWith(cancellationRequestedAt: requestedAt),
-      );
-      _publishBatch(updated, stage: PhoneTransferProgressStage.cancelling);
-      _cancelledFiles.add(key);
-      await active.cancel();
-      return;
-    }
-    final requestedAt = DateTime.now().millisecondsSinceEpoch;
-    var updated = await _replaceFile(
-      batch,
-      index,
-      file.copyWith(
-        cancellationRequestedAt: requestedAt,
-        status: PhoneTransferStatus.preparing,
-      ),
-    );
-    _publishBatch(updated, stage: PhoneTransferProgressStage.cancelling);
-    _cancelledFiles.add('$transferId:${file.fileId}');
-    _preparationTokens['${file.fileId}:${file.preparationAttempt}']?.cancel();
-    await _finishCancellation(updated, index);
-  }
+  Future<void> cancelFile(String transferId, String fileId) =>
+      _cancelFiles(transferId, (file) => file.fileId == fileId);
 
-  Future<void> cancelBatch(String transferId) async {
-    final batch = (await history.load())
-        .where((item) => item.transferId == transferId)
-        .firstOrNull;
+  Future<void> cancelBatch(String transferId) =>
+      _cancelFiles(transferId, (_) => true);
+
+  Future<void> _cancelFiles(
+    String transferId,
+    bool Function(PhoneTransferFile file) selected,
+  ) async {
+    final batch = await _currentBatch(transferId);
     if (batch == null) return;
-    for (final file in batch.files.where((file) => !_isTerminal(file.status))) {
-      await cancelFile(transferId, file.fileId);
+    final cancelling = batch.files
+        .where((file) => !_isTerminal(file.status) && selected(file))
+        .toList(growable: false);
+    if (cancelling.isEmpty) return;
+    final fileIds = {for (final file in cancelling) file.fileId};
+    final requestedAt = DateTime.now().millisecondsSinceEpoch;
+    final requested = batch.copyWith(
+      updatedAtMs: requestedAt,
+      files: batch.files
+          .map(
+            (file) => !fileIds.contains(file.fileId)
+                ? file
+                : file.copyWith(
+                    cancellationRequestedAt: requestedAt,
+                    status:
+                        _activeTransferCancellations.containsKey(
+                          '$transferId:${file.fileId}',
+                        )
+                        ? file.status
+                        : PhoneTransferStatus.preparing,
+                  ),
+          )
+          .toList(growable: false),
+    );
+    _updateLive(requested);
+    await history.upsert(requested);
+    _publishSnapshot(requested);
+    _publishBatch(requested, stage: PhoneTransferProgressStage.cancelling);
+    for (final file in cancelling) {
+      _cancelledFiles.add('$transferId:${file.fileId}');
+      _preparationTokens['${file.fileId}:${file.preparationAttempt}']?.cancel();
     }
+    for (final file in cancelling) {
+      await _activeTransferCancellations['$transferId:${file.fileId}']
+          ?.cancel();
+    }
+    await _finishCancellation(
+      transferId,
+      (file) => fileIds.contains(file.fileId),
+    );
   }
 
   Future<void> removeHistory(PhoneTransferBatch batch) async {
-    final current = (await history.load())
-        .where((item) => item.transferId == batch.transferId)
-        .firstOrNull;
+    final current = await _currentBatch(batch.transferId);
     if (current == null ||
         current.files.any((file) => !_isTerminal(file.status))) {
       return;
@@ -206,31 +237,41 @@ class PhoneTransferSender {
     }
   }
 
-  Future<void> _finishCancellation(PhoneTransferBatch batch, int index) async {
-    final file = batch.files[index];
-    final reference = file.sourceReference;
-    if (reference?.ownership == PhoneTransferSourceOwnership.managed) {
-      // A managed reference persisted in the row is already committed. Keep
-      // it available for an explicit retry; only an uncommitted stage is
-      // eligible for discard by the source reader.
-    }
-    // A cancelled Android document row remains retryable, so its picker grant
-    // stays owned by history until retry succeeds or the user removes the row.
-    final cancelled = await _replaceFile(
-      batch,
-      index,
-      file.copyWith(
-        status: PhoneTransferStatus.cancelled,
-        clearPreparationPhase: true,
-        clearCancellationRequestedAt: true,
-      ),
+  /// Marks the selected unfinished files as cancelled. A managed stage and a
+  /// document grant stay with the row, so a cancelled file can be retried
+  /// until the user removes it.
+  Future<void> _finishCancellation(
+    String transferId,
+    bool Function(PhoneTransferFile file) selected,
+  ) async {
+    // Read again: a file may have finished while the cancel was on its way.
+    final batch = await _currentBatch(transferId);
+    if (batch == null) return;
+    final cancelled = batch.files
+        .where((file) => !_isTerminal(file.status) && selected(file))
+        .toSet();
+    if (cancelled.isEmpty) return;
+    final files = batch.files
+        .map(
+          (file) => cancelled.contains(file)
+              ? file.copyWith(
+                  status: PhoneTransferStatus.cancelled,
+                  clearPreparationPhase: true,
+                  clearCancellationRequestedAt: true,
+                )
+              : file,
+        )
+        .toList(growable: false);
+    final updated = batch.copyWith(
+      files: files,
+      status: _deriveBatchStatus(files),
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
-    final terminal = cancelled.copyWith(
-      status: _deriveBatchStatus(cancelled.files),
-    );
-    await history.upsert(terminal);
-    _publishSnapshot(terminal);
-    _publishBatch(terminal, stage: PhoneTransferProgressStage.failed);
+    _updateLive(updated);
+    await history.upsert(updated);
+    _cleanupTrackingForBatch(updated);
+    _publishSnapshot(updated);
+    _publishBatch(updated, stage: PhoneTransferProgressStage.failed);
   }
 
   static bool _isTerminal(PhoneTransferStatus status) =>
@@ -263,18 +304,27 @@ class PhoneTransferSender {
                   ? left.transferId.compareTo(right.transferId)
                   : created;
             });
+      // Every turn is taken up front, so a file picked while the first of
+      // these is still sending queues behind them all.
       for (final batch in pending) {
+        _registerSendTurn(batch.transferId);
+      }
+      for (final stale in pending) {
+        // The user may have cancelled or removed it in the meantime.
+        final batch = await _currentBatch(stale.transferId);
+        if (batch == null || batch.files.every((f) => _isTerminal(f.status))) {
+          _completeSendTurn(stale.transferId);
+          continue;
+        }
         final sources = <PhoneTransferSource>[];
         try {
           for (final file in batch.files) {
             if (_isTerminal(file.status)) continue;
             sources.add(_sourceForFile(file));
           }
-          if (sources.isNotEmpty) {
-            _registerSendTurn(batch.transferId);
-            await _schedulePreparation(batch, sources);
-          }
+          await _schedulePreparation(batch, sources);
         } on Object catch (error) {
+          _completeSendTurn(batch.transferId);
           final failed = batch.copyWith(
             status: PhoneTransferStatus.failed,
             files: batch.files
@@ -387,7 +437,7 @@ class PhoneTransferSender {
         end: true,
       );
     }
-    await history.upsert(batch);
+    // Only timing changed since the durable row; the next step writes it.
     _batchCreatedController.add(batch);
     await onBatchCreated?.call(batch);
     unawaited(_schedulePreparation(batch, sources));
@@ -403,9 +453,7 @@ class PhoneTransferSender {
     final deadline = DateTime.now().add(timeout);
     var delay = const Duration(milliseconds: 100);
     while (true) {
-      final batch = (await history.load())
-          .where((item) => item.transferId == transferId)
-          .firstOrNull;
+      final batch = await history.loadBatch(transferId);
       if (batch == null) {
         throw StateError('Transfer $transferId no longer exists.');
       }
@@ -430,9 +478,16 @@ class PhoneTransferSender {
   ) {
     final existing = _preparationRuns[initial.transferId];
     if (existing != null) return existing;
-    final run = _runPreparation(initial, sources);
+    _liveBatches[initial.transferId] = initial;
+    final run = _runPreparation(initial, sources).whenComplete(() {
+      _preparationRuns.remove(initial.transferId);
+      _liveBatches.remove(initial.transferId);
+      _cancelledFiles.removeWhere(
+        (key) => key.startsWith('${initial.transferId}:'),
+      );
+    });
     _preparationRuns[initial.transferId] = run;
-    return run.whenComplete(() => _preparationRuns.remove(initial.transferId));
+    return run;
   }
 
   Future<void> _runPreparation(
@@ -445,6 +500,7 @@ class PhoneTransferSender {
     Future<_TransferSession?>? setupFuture;
     AsyncError? setupError;
     _TransferSession? handedOffSession;
+    var sending = false;
     try {
       for (final source in sources) {
         if (_isPersistedDocumentSource(source)) {
@@ -463,6 +519,10 @@ class PhoneTransferSender {
       }
       final pairingForSetup = await pairingFuture;
       if (pairingForSetup != null) {
+        crypto.prepareKey(
+          pairingSecret: pairingForSetup.secret,
+          transferId: batch.transferId,
+        );
         // Hello features decide whether we can skip the pre-offer hash, so
         // the session is opened before source hashing. The offer still waits
         // until every file is prepared.
@@ -517,7 +577,7 @@ class PhoneTransferSender {
               );
             },
             onTiming: (stage, end) async {
-              batch = await _markTiming(batch, index, stage, end: end);
+              batch = _markTimingValue(batch, index, stage, end: end);
             },
           );
           uncommittedStage =
@@ -549,6 +609,10 @@ class PhoneTransferSender {
               preparedBytes: prepared.size,
               preparationTotalBytes: prepared.size,
             ),
+            // A stage must be recorded before the grant it replaces is given
+            // up. Everything else is prepared again after a restart.
+            persist: uncommittedStage != null,
+            publish: true,
           );
           if (uncommittedStage != null) {
             if (_isPersistedDocumentSource(sources[sourceIndex])) {
@@ -583,7 +647,6 @@ class PhoneTransferSender {
             await _discardSourceBestEffort(uncommittedStage);
           }
           _preparationTokens.remove(key);
-          _cancelledFiles.remove('${batch.transferId}:${file.fileId}');
         }
       }
       if (sourceBlocked) {
@@ -592,7 +655,7 @@ class PhoneTransferSender {
           status: PhoneTransferStatus.waitingForSource,
           updatedAtMs: DateTime.now().millisecondsSinceEpoch,
         );
-        await history.upsert(batch);
+        await _saveRunning(batch);
         _publishBatch(
           batch,
           stage: PhoneTransferProgressStage.waitingForSource,
@@ -603,7 +666,7 @@ class PhoneTransferSender {
         status: PhoneTransferStatus.queued,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
-      await history.upsert(batch);
+      await _saveRunning(batch);
       final pairing = pairingForSetup ?? await pairingFuture;
       if (pairing == null) {
         throw StateError('Pair with a laptop before sending files.');
@@ -613,19 +676,15 @@ class PhoneTransferSender {
       }
       final predecessor = _sendPredecessors[initial.transferId];
       if (predecessor != null) await predecessor;
+      _throwIfCancelled(batch.transferId);
+      sending = true;
       await _send(pairing, batch, preparedSession: handedOffSession);
     } on PreparationCancelled {
-      final latest = (await history.load())
-          .where((item) => item.transferId == batch.transferId)
-          .firstOrNull;
-      if (latest != null) {
-        for (var i = 0; i < latest.files.length; i++) {
-          if (!_isTerminal(latest.files[i].status)) {
-            await _finishCancellation(latest, i);
-          }
-        }
-      }
+      await _finishCancellation(batch.transferId, (_) => true);
     } on Object catch (error) {
+      // [_send] recorded the failure on its own, newer copy of the batch.
+      // Writing this one would mark files it had completed as failed.
+      if (sending) return;
       batch = batch.copyWith(
         status: PhoneTransferStatus.failed,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
@@ -645,18 +704,16 @@ class PhoneTransferSender {
             )
             .toList(growable: false),
       );
+      _updateLive(batch);
       await history.upsert(batch);
       _cleanupTrackingForBatch(batch);
       _publishSnapshot(batch);
       _publishBatch(batch, stage: PhoneTransferProgressStage.failed);
     } finally {
-      final pendingSetup = setupFuture;
-      if (pendingSetup != null) {
+      // [_send] closes the session it was given. Without a send, nobody has.
+      if (!sending) {
         try {
-          final prepared = await pendingSetup;
-          if (prepared != null && !identical(prepared, handedOffSession)) {
-            await prepared.close();
-          }
+          await (await setupFuture)?.close();
         } catch (_) {
           // The preparation error already owns the durable failure state.
         }
@@ -777,6 +834,7 @@ class PhoneTransferSender {
       try {
         digest = await _hashFile(
           file,
+          info.size,
           token: token,
           onBytes: (bytes) =>
               onPhase(PhoneTransferPreparationPhase.hashing, bytes, info.size),
@@ -939,7 +997,7 @@ class PhoneTransferSender {
           )
           .toList(growable: false);
       final updated = batch.copyWith(files: files);
-      await history.upsert(updated);
+      await _saveRunning(updated);
       _publishBatch(updated, stage: _progressStageForPhase(phase));
       return updated;
     }
@@ -952,6 +1010,8 @@ class PhoneTransferSender {
         preparedBytes: 0,
         preparationStartedAt: file.preparationStartedAt ?? batch.createdAtMs,
       ),
+      persist: false,
+      publish: true,
     );
     _publishBatch(
       updated,
@@ -977,10 +1037,12 @@ class PhoneTransferSender {
         : preparedBytes;
     final now = DateTime.now().millisecondsSinceEpoch;
     final key = '${file.fileId}:${file.preparationAttempt}';
+    final phaseChanged = file.preparationPhase != phase;
+    final finished = safeBytes == preparationTotalBytes;
+    // Preparation starts over after a restart, so this only keeps the row
+    // roughly current for a file that takes a while.
     final shouldPersist =
-        file.preparationPhase != phase ||
-        safeBytes == preparationTotalBytes ||
-        now - (_lastPreparationPersist[key] ?? 0) >= 1000;
+        now - _lastPreparationPersist.putIfAbsent(key, () => now) >= 1000;
     final updated = await _replaceFile(
       batch,
       index,
@@ -991,11 +1053,12 @@ class PhoneTransferSender {
         preparationStartedAt: file.preparationStartedAt ?? batch.createdAtMs,
       ),
       persist: shouldPersist,
+      publish: shouldPersist || phaseChanged || finished,
     );
     if (shouldPersist) _lastPreparationPersist[key] = now;
     if (now - (_lastPreparationPublish[key] ?? 0) >= 100 ||
-        safeBytes == preparationTotalBytes ||
-        file.preparationPhase != phase) {
+        finished ||
+        phaseChanged) {
       _lastPreparationPublish[key] = now;
       _publishBatch(
         updated,
@@ -1127,6 +1190,9 @@ class PhoneTransferSender {
               file.status == PhoneTransferStatus.cancelled,
         )
         .toList(growable: false);
+    // A missing source has to fail here. Past this point it would leave a row
+    // that prepares forever and a send turn that blocks every later batch.
+    final sources = retryable.map(_sourceForFile).toList(growable: false);
     final now = DateTime.now().millisecondsSinceEpoch;
     final reset = batch.copyWith(
       status: PhoneTransferStatus.preparing,
@@ -1150,15 +1216,12 @@ class PhoneTransferSender {
           )
           .toList(),
     );
+    _updateLive(reset);
     await history.upsert(reset);
     _registerSendTurn(reset.transferId);
-    final sources = <PhoneTransferSource>[];
-    for (final file in reset.files) {
-      if (file.status == PhoneTransferStatus.preparing) {
-        _cancelledFiles.remove('${reset.transferId}:${file.fileId}');
-        sources.add(_sourceForFile(file));
-      }
-    }
+    _cancelledFiles.removeWhere(
+      (key) => key.startsWith('${reset.transferId}:'),
+    );
     unawaited(_schedulePreparation(reset, sources));
     return reset;
   }
@@ -1187,33 +1250,47 @@ class PhoneTransferSender {
     var batch = initial.copyWith(
       status: PhoneTransferStatus.active,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      files: [
+        for (final (index, file) in initial.files.indexed)
+          index == 0 && file.status != PhoneTransferStatus.completed
+              ? file.copyWith(
+                  status: PhoneTransferStatus.active,
+                  preparationPhase: PhoneTransferPreparationPhase.connecting,
+                  preparedBytes: 0,
+                  preparationStartedAt:
+                      file.preparationStartedAt ?? initial.createdAtMs,
+                )
+              : file,
+      ],
     );
-    await history.upsert(batch);
-    if (batch.files.isNotEmpty) {
-      batch = await _replaceFile(
-        batch,
-        0,
-        batch.files.first.copyWith(
-          status: PhoneTransferStatus.active,
-          preparationPhase: PhoneTransferPreparationPhase.connecting,
-          preparedBytes: 0,
-          preparationStartedAt:
-              batch.files.first.preparationStartedAt ?? batch.createdAtMs,
-        ),
-      );
+    _TransferSession? session = preparedSession;
+    final stopwatch = Stopwatch();
+    var offered = false;
+    _TransferSession? cancelledOn;
+    var lastPublishedMs = 0;
+
+    // Without this the laptop keeps the batch's next file active, and its
+    // queue moves nothing else in either direction.
+    void cancelOnLaptop() {
+      final current = session;
+      if (!offered || current == null || identical(cancelledOn, current)) {
+        return;
+      }
+      cancelledOn = current;
+      _cancelBatchOnLaptop(current, batch.transferId);
+    }
+
+    try {
+      await _saveRunning(batch);
+      _publishSnapshot(batch);
       _publishBatch(
         batch,
         stage: PhoneTransferProgressStage.connecting,
         currentFileIndex: 0,
         currentFilename: batch.files.first.filename,
       );
-    }
-    _TransferSession? session;
-    final stopwatch = Stopwatch();
-    String? activeFileId;
-    try {
       for (var index = 0; index < batch.files.length; index++) {
-        batch = await _markTiming(batch, index, TransferTimingStage.offerSent);
+        batch = _markTimingValue(batch, index, TransferTimingStage.offerSent);
       }
       final openedSession =
           preparedSession ?? await _openSession(pairing, batch);
@@ -1222,8 +1299,9 @@ class PhoneTransferSender {
       if (preparedSession != null) {
         _sendOffer(openedSession, batch);
       }
+      offered = true;
       for (var index = 0; index < batch.files.length; index++) {
-        batch = await _markTiming(
+        batch = _markTimingValue(
           batch,
           index,
           TransferTimingStage.offerSent,
@@ -1234,13 +1312,8 @@ class PhoneTransferSender {
 
       for (var index = 0; index < batch.files.length; index++) {
         var transferFile = batch.files[index];
-        activeFileId = transferFile.fileId;
         if (transferFile.status == PhoneTransferStatus.completed) continue;
-        if (_cancelledFiles.contains(
-          '${batch.transferId}:${transferFile.fileId}',
-        )) {
-          throw const PreparationCancelled();
-        }
+        _throwIfCancelled(batch.transferId);
         if (transferFile.status != PhoneTransferStatus.active) {
           transferFile = transferFile.copyWith(
             status: PhoneTransferStatus.active,
@@ -1249,20 +1322,21 @@ class PhoneTransferSender {
             preparationStartedAt:
                 transferFile.preparationStartedAt ?? batch.createdAtMs,
           );
-          batch = await _replaceFile(batch, index, transferFile);
+          batch = await _replaceFile(
+            batch,
+            index,
+            transferFile,
+            persist: false,
+            publish: true,
+          );
         }
         final cancellationKey = '${batch.transferId}:${transferFile.fileId}';
-        final cancellationTransferId = batch.transferId;
-        final cancellationFileId = transferFile.fileId;
+        // Cancelling one file ends the whole attempt, so the laptop is told
+        // about the whole batch and not only the file on the wire.
         final cancellation = _ActiveTransferCancellation(
           sendCancel: () async {
-            activeSession.connection.sendTransferControl({
-              'v': 1,
-              'kind': 'transfer_cancel',
-              'transferId': cancellationTransferId,
-              'fileId': cancellationFileId,
-            });
-            await activeSession.close();
+            cancelOnLaptop();
+            await session?.close();
           },
         );
         _activeTransferCancellations[cancellationKey] = cancellation;
@@ -1274,9 +1348,14 @@ class PhoneTransferSender {
         );
         if (transferFile.preparationPhase != null) {
           transferFile = transferFile.copyWith(clearPreparationPhase: true);
-          batch = await _replaceFile(batch, index, transferFile);
+          batch = await _replaceFile(
+            batch,
+            index,
+            transferFile,
+            persist: false,
+          );
         }
-        batch = await _markTiming(
+        batch = _markTimingValue(
           batch,
           index,
           TransferTimingStage.acceptReceived,
@@ -1291,7 +1370,7 @@ class PhoneTransferSender {
             timeout: acceptanceTimeout,
           );
         } finally {
-          batch = await _markTiming(
+          batch = _markTimingValue(
             batch,
             index,
             TransferTimingStage.acceptReceived,
@@ -1300,13 +1379,9 @@ class PhoneTransferSender {
           );
         }
         transferFile = batch.files[index];
-        if (_cancelledFiles.contains(
-          '${batch.transferId}:${transferFile.fileId}',
-        )) {
-          throw const PreparationCancelled();
-        }
         session = acceptedSession.session;
         activeSession = acceptedSession.session;
+        _throwIfCancelled(batch.transferId);
         var accepted = acceptedSession.accepted;
         if (!stopwatch.isRunning) stopwatch.start();
         var applied = await _applyAcceptance(
@@ -1348,20 +1423,37 @@ class PhoneTransferSender {
           final transferId = batch.transferId;
           final fileId = transferFile.fileId;
           final fileSize = transferFile.size;
-          Future<_PreparedChunk> prepareChunk(int at, int count) async {
-            if (source != null) await source.setPosition(at);
-            final plaintext = count == 0
-                ? <int>[]
-                : sourceUri != null
-                ? await sourceReader.readAt(
-                    sourceUri,
-                    offset: at,
-                    length: count,
-                  )
-                : await source!.read(count);
-            if (plaintext.length != count) {
+          Future<List<int>> readSource(int at, int count) async {
+            if (count == 0) return const [];
+            final List<int> bytes;
+            if (sourceUri != null) {
+              bytes = await sourceReader.readAt(
+                sourceUri,
+                offset: at,
+                length: count,
+              );
+            } else {
+              await source!.setPosition(at);
+              bytes = await source.read(count);
+            }
+            if (bytes.length != count) {
               throw StateError('Source file changed during transfer.');
             }
+            return bytes;
+          }
+
+          final deferredHash = transferFile.sha256 == _unknownSha256;
+          final digest = deferredHash
+              ? _SourceDigest(fileSize: fileSize, read: readSource)
+              : null;
+          Future<_PreparedChunk> prepareChunk(int at, int count) async {
+            // Catches up on bytes the laptop already has. It shares the open
+            // source with the read below, so it has to come first.
+            await digest?.catchUpTo(at);
+            final plaintext = await readSource(at, count);
+            final hashing = digest?.add(at, plaintext) ?? Future<void>.value();
+            // Awaited below; this only covers encryption failing first.
+            hashing.ignore();
             final encrypted = await crypto.encrypt(
               metadata: TransferChunkMetadata(
                 transferId: transferId,
@@ -1372,14 +1464,16 @@ class PhoneTransferSender {
               plaintext: plaintext,
               pairingSecret: pairing.secret,
             );
-            return _PreparedChunk(encrypted: encrypted, plaintext: plaintext);
+            await hashing;
+            return _PreparedChunk(
+              encrypted: encrypted,
+              sha256: at + count == fileSize ? await digest?.finish() : null,
+            );
           }
 
-          // The next chunk is read and encrypted while the current one is on
-          // the wire, so the network is not idle during disk and crypto work.
+          // The next chunk is read, hashed and encrypted while the current one
+          // is on the wire, so the network is not idle during that work.
           Future<_PreparedChunk>? nextChunk;
-          final deferredHash = transferFile.sha256 == _unknownSha256;
-          final hasher = deferredHash ? _RunningSha256() : null;
           var nextOffset = -1;
           var nextCount = -1;
           Future<void> dropNextChunk() async {
@@ -1397,22 +1491,18 @@ class PhoneTransferSender {
               final count = transferFile.size == 0
                   ? 0
                   : min(effectiveChunkBytes, remaining);
-              final EncryptedTransferChunk encrypted;
-              final List<int> plaintext;
+              final _PreparedChunk prepared;
               final pending = nextChunk;
               if (pending != null &&
                   nextOffset == offset &&
                   nextCount == count) {
                 nextChunk = null;
-                final prepared = await pending;
-                encrypted = prepared.encrypted;
-                plaintext = prepared.plaintext;
+                prepared = await pending;
               } else {
                 await dropNextChunk();
-                final prepared = await prepareChunk(offset, count);
-                encrypted = prepared.encrypted;
-                plaintext = prepared.plaintext;
+                prepared = await prepareChunk(offset, count);
               }
+              final encrypted = prepared.encrypted;
               final plaintextLength = encrypted.plaintextBytes;
               final following = offset + plaintextLength;
               if (following < fileSize) {
@@ -1424,7 +1514,7 @@ class PhoneTransferSender {
                 nextChunk = prefetch;
               }
               if (!firstPayloadMarked) {
-                batch = await _markTiming(
+                batch = _markTimingValue(
                   batch,
                   index,
                   TransferTimingStage.firstPayloadByte,
@@ -1433,7 +1523,7 @@ class PhoneTransferSender {
               }
               if (offset + plaintextLength == transferFile.size &&
                   !lastPayloadMarked) {
-                batch = await _markTiming(
+                batch = _markTimingValue(
                   batch,
                   index,
                   TransferTimingStage.lastPayloadByte,
@@ -1441,26 +1531,13 @@ class PhoneTransferSender {
                 lastPayloadMarked = true;
               }
               _ChunkResult result;
-              String? digest;
               try {
-                if (hasher != null) {
-                  await _ensureHashedThrough(
-                    hasher: hasher,
-                    offset: offset,
-                    source: source,
-                    sourceUri: sourceUri,
-                    chunkBytes: effectiveChunkBytes,
-                  );
-                  hasher.add(plaintext);
-                  if (offset + plaintextLength == fileSize) {
-                    digest = hasher.close();
-                  }
-                }
                 result = await _putChunk(
                   pairing: pairing,
                   chunk: encrypted,
                   client: activeSession.client,
-                  sha256: digest,
+                  sha256: prepared.sha256,
+                  fileBytes: following == fileSize ? fileSize : 0,
                 );
               } catch (error) {
                 if (error case _TransferOffsetConflict(
@@ -1567,7 +1644,7 @@ class PhoneTransferSender {
                 continue;
               }
               if (firstPayloadMarked) {
-                batch = await _markTiming(
+                batch = _markTimingValue(
                   batch,
                   index,
                   TransferTimingStage.firstPayloadByte,
@@ -1575,7 +1652,7 @@ class PhoneTransferSender {
                 );
               }
               if (result.complete && lastPayloadMarked) {
-                batch = await _markTiming(
+                batch = _markTimingValue(
                   batch,
                   index,
                   TransferTimingStage.lastPayloadByte,
@@ -1593,14 +1670,16 @@ class PhoneTransferSender {
               }
               offset = result.confirmedOffset;
               remainingPutRetries = reconnectBackoff.length;
-              transferFile = transferFile.copyWith(
+              // From the batch, which also holds the timing marked above.
+              transferFile = batch.files[index].copyWith(
                 confirmedOffset: offset,
-                sha256: digest ?? transferFile.sha256,
+                sha256: prepared.sha256 ?? transferFile.sha256,
               );
+              // A finished file is written once, as completed, just below.
               final shouldPersist =
-                  result.complete ||
-                  offset == transferFile.size ||
-                  offset - lastPersistedOffset >= 4 * 1024 * 1024;
+                  !result.complete &&
+                  (offset == transferFile.size ||
+                      offset - lastPersistedOffset >= 4 * 1024 * 1024);
               batch = await _replaceFile(
                 batch,
                 index,
@@ -1608,17 +1687,26 @@ class PhoneTransferSender {
                 persist: shouldPersist,
               );
               if (shouldPersist) lastPersistedOffset = offset;
-              _publishBatch(
-                batch,
-                stage: PhoneTransferProgressStage.transferring,
-                currentFileIndex: index,
-                currentFilename: transferFile.filename,
-                bytesPerSecond: _bytesPerSecond(batch, stopwatch),
-              );
+              // The Files screen rebuilds on each of these, so they are paced
+              // by what an eye can follow and not by the network.
+              final sinceStart = stopwatch.elapsedMilliseconds;
+              if (!result.complete &&
+                  (lastPublishedMs == 0 ||
+                      sinceStart - lastPublishedMs >= 100)) {
+                lastPublishedMs = max(1, sinceStart);
+                _publishBatch(
+                  batch,
+                  stage: PhoneTransferProgressStage.transferring,
+                  currentFileIndex: index,
+                  currentFilename: transferFile.filename,
+                  bytesPerSecond: _bytesPerSecond(batch, stopwatch),
+                );
+              }
               if (result.complete) break;
             }
           } finally {
             await dropNextChunk();
+            digest?.dispose();
             await source?.close();
           }
         } else {
@@ -1627,33 +1715,27 @@ class PhoneTransferSender {
               (transferFile.sha256 == _unknownSha256 ||
                   transferFile.sha256 == completedDigest)) {
             transferFile = transferFile.copyWith(sha256: completedDigest);
-            batch = await _replaceFile(batch, index, transferFile);
+            batch = await _replaceFile(
+              batch,
+              index,
+              transferFile,
+              persist: false,
+            );
           }
-          batch = await _markTiming(
+          batch = _markTimingValue(
             batch,
             index,
             TransferTimingStage.firstPayloadByte,
             end: true,
           );
-          batch = await _markTiming(
+          batch = _markTimingValue(
             batch,
             index,
             TransferTimingStage.lastPayloadByte,
             end: true,
           );
         }
-        batch = await _markTiming(
-          batch,
-          index,
-          TransferTimingStage.durableCompletion,
-        );
-        transferFile = batch.files[index];
-        transferFile = transferFile.copyWith(
-          status: PhoneTransferStatus.completed,
-          confirmedOffset: transferFile.size,
-        );
-        batch = await _replaceFile(batch, index, transferFile);
-        batch = await _markTiming(
+        batch = _markTimingValue(
           batch,
           index,
           TransferTimingStage.durableCompletion,
@@ -1661,14 +1743,20 @@ class PhoneTransferSender {
         );
         transferFile = batch.files[index];
         final reference = transferFile.sourceReference;
+        final managed =
+            reference?.ownership == PhoneTransferSourceOwnership.managed;
         final transientDocument =
             reference?.kind == PhoneTransferSourceKind.androidDocumentUri &&
             reference!.persisted == false;
-        if (reference?.ownership == PhoneTransferSourceOwnership.managed ||
-            transientDocument) {
-          if (reference?.ownership == PhoneTransferSourceOwnership.managed) {
-            await sourceReader.release(reference!.reference);
-          }
+        transferFile = transferFile.copyWith(
+          status: PhoneTransferStatus.completed,
+          confirmedOffset: transferFile.size,
+          clearSourceReference: transientDocument && !managed,
+        );
+        batch = await _replaceFile(batch, index, transferFile);
+        if (managed) {
+          // The stage is only given up once the row says it is not needed.
+          await sourceReader.release(reference!.reference);
           transferFile = transferFile.copyWith(clearSourceReference: true);
           batch = await _replaceFile(batch, index, transferFile);
         }
@@ -1690,16 +1778,19 @@ class PhoneTransferSender {
         status: PhoneTransferStatus.completed,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
+      _updateLive(batch);
       await history.upsert(batch);
       _publishSnapshot(batch);
       _publishBatch(batch, stage: PhoneTransferProgressStage.completed);
       return batch;
     } catch (error) {
-      if (error is PreparationCancelled ||
-          (activeFileId != null &&
-              _cancelledFiles.contains('${batch.transferId}:$activeFileId'))) {
+      if (error is PreparationCancelled || _batchCancelled(batch.transferId)) {
+        cancelOnLaptop();
         throw const PreparationCancelled();
       }
+      // After a lost connection the laptop keeps the batch so that a retry can
+      // resume it. Any other failure ends the attempt on both sides.
+      if (!_isTransientTransferError(error)) cancelOnLaptop();
       batch = batch.copyWith(
         status: PhoneTransferStatus.failed,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
@@ -1720,6 +1811,7 @@ class PhoneTransferSender {
             )
             .toList(),
       );
+      _updateLive(batch);
       await history.upsert(batch);
       _publishSnapshot(batch);
       _publishBatch(batch, stage: PhoneTransferProgressStage.failed);
@@ -1768,6 +1860,18 @@ class PhoneTransferSender {
     }
   }
 
+  void _cancelBatchOnLaptop(_TransferSession session, String transferId) {
+    try {
+      session.connection.sendTransferControl({
+        'v': 1,
+        'kind': 'transfer_cancel',
+        'transferId': transferId,
+      });
+    } on Object {
+      // The socket is already gone, and the local cancel stands without it.
+    }
+  }
+
   void _sendOffer(_TransferSession session, PhoneTransferBatch batch) {
     session.connection.sendTransferControl({
       'v': 1,
@@ -1802,11 +1906,7 @@ class PhoneTransferSender {
           ),
         );
       } catch (error) {
-        if (_cancelledFiles.contains(
-          '${batch.transferId}:${transferFile.fileId}',
-        )) {
-          throw const PreparationCancelled();
-        }
+        _throwIfCancelled(batch.transferId);
         if (!_isTransientTransferError(error) || reconnectBackoff.isEmpty) {
           rethrow;
         }
@@ -1815,17 +1915,9 @@ class PhoneTransferSender {
     }
     await currentSession.close();
     for (final delay in reconnectBackoff) {
-      if (_cancelledFiles.contains(
-        '${batch.transferId}:${transferFile.fileId}',
-      )) {
-        throw const PreparationCancelled();
-      }
+      _throwIfCancelled(batch.transferId);
       if (delay > Duration.zero) await Future<void>.delayed(delay);
-      if (_cancelledFiles.contains(
-        '${batch.transferId}:${transferFile.fileId}',
-      )) {
-        throw const PreparationCancelled();
-      }
+      _throwIfCancelled(batch.transferId);
       _TransferSession? replacement;
       try {
         replacement = await _openSession(pairing, batch);
@@ -1842,9 +1934,13 @@ class PhoneTransferSender {
           ),
         );
       } catch (candidate) {
-        if (_cancelledFiles.contains(
-          '${batch.transferId}:${transferFile.fileId}',
-        )) {
+        if (_batchCancelled(batch.transferId)) {
+          // This session made the offer again, so the cancel sent on the old
+          // one does not cover it, and nobody else will close it.
+          if (replacement != null) {
+            _cancelBatchOnLaptop(replacement, batch.transferId);
+            await replacement.close();
+          }
           throw const PreparationCancelled();
         }
         reconnectError = candidate;
@@ -1866,12 +1962,20 @@ class PhoneTransferSender {
       accepted.maxChunkBytes,
       localMaximum: chunkBytes,
     );
-    final updatedFile = transferFile.copyWith(
+    final updatedFile = batch.files[index].copyWith(
       status: PhoneTransferStatus.active,
       confirmedOffset: accepted.confirmedOffset,
       clearPreparationPhase: true,
     );
-    final updatedBatch = await _replaceFile(batch, index, updatedFile);
+    final updatedBatch = await _replaceFile(
+      batch,
+      index,
+      updatedFile,
+      // One more request finishes the file, and that is written as completed.
+      persist:
+          transferFile.size - accepted.confirmedOffset > effectiveChunkBytes,
+      publish: true,
+    );
     _publishBatch(
       updatedBatch,
       stage: PhoneTransferProgressStage.transferring,
@@ -1948,6 +2052,7 @@ class PhoneTransferSender {
     required PairingCode pairing,
     required EncryptedTransferChunk chunk,
     required HttpClient client,
+    required int fileBytes,
     String? sha256,
   }) async {
     final path =
@@ -1968,7 +2073,12 @@ class PhoneTransferSender {
       request.headers.set('x-vidyut-sha256', sha256);
     }
     request.add(chunk.ciphertext);
-    final response = await request.close().timeout(const Duration(seconds: 30));
+    final response = await request.close().timeout(
+      TransferChunkPolicy.uploadTimeout(
+        chunkBytes: chunk.ciphertext.length,
+        verifiedBytes: fileBytes,
+      ),
+    );
     final body = await utf8.decodeStream(
       response.timeout(const Duration(seconds: 30)),
     );
@@ -2005,19 +2115,30 @@ class PhoneTransferSender {
     );
   }
 
+  /// Applies one file's step to a running batch.
+  ///
+  /// Each write commits the whole history to flash, so only steps a restart
+  /// depends on are persisted. [publish] shows the others on screen.
   Future<PhoneTransferBatch> _replaceFile(
     PhoneTransferBatch batch,
     int index,
     PhoneTransferFile file, {
     bool persist = true,
+    bool? publish,
   }) async {
+    // A finished file stays finished: the laptop has it, whatever was asked
+    // while its last reply was on the way.
+    if (file.status != PhoneTransferStatus.completed) {
+      _throwIfCancelled(batch.transferId);
+    }
     final files = [...batch.files]..[index] = file;
     final updated = batch.copyWith(
       files: files,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
+    _updateLive(updated);
     if (persist) await history.upsert(updated);
-    if (persist) _publishSnapshot(updated);
+    if (publish ?? persist) _publishSnapshot(updated);
     if (persist && _isTerminal(file.status)) {
       _cleanupTrackingForFile(batch.transferId, file.fileId);
     }
@@ -2083,26 +2204,6 @@ class PhoneTransferSender {
     } catch (_) {
       // A failed cleanup must not mask the preparation error.
     }
-  }
-
-  Future<PhoneTransferBatch> _markTiming(
-    PhoneTransferBatch batch,
-    int index,
-    String stage, {
-    bool end = false,
-    int? wallEventMs,
-  }) async {
-    return _replaceFile(
-      batch,
-      index,
-      _markTimingValue(
-        batch,
-        index,
-        stage,
-        end: end,
-        wallEventMs: wallEventMs,
-      ).files[index],
-    );
   }
 
   void _publish(PhoneTransferProgress value) {
@@ -2180,61 +2281,30 @@ class PhoneTransferSender {
         .toList(),
   };
 
-  Future<void> _ensureHashedThrough({
-    required _RunningSha256 hasher,
-    required int offset,
-    required RandomAccessFile? source,
-    required String? sourceUri,
-    required int chunkBytes,
-  }) async {
-    if (hasher.hashedThrough == offset && !hasher.closed) return;
-    hasher.reset();
-    if (offset == 0) return;
-    if (source != null) {
-      await source.setPosition(0);
-      var remaining = offset;
-      while (remaining > 0) {
-        final chunk = await source.read(min(chunkBytes, remaining));
-        if (chunk.isEmpty) {
-          throw StateError('Source file changed during transfer.');
-        }
-        hasher.add(chunk);
-        remaining -= chunk.length;
-      }
-      return;
-    }
-    var at = 0;
-    while (at < offset) {
-      final count = min(chunkBytes, offset - at);
-      final chunk = await sourceReader.readAt(
-        sourceUri!,
-        offset: at,
-        length: count,
-      );
-      if (chunk.length != count) {
-        throw StateError('Source file changed during transfer.');
-      }
-      hasher.add(chunk);
-      at += count;
-    }
-  }
-
   Future<String> _hashFile(
-    File file, {
-    _PreparationToken? token,
-    Future<void> Function(int bytes)? onBytes,
+    File file,
+    int size, {
+    required _PreparationToken token,
+    required Future<void> Function(int bytes) onBytes,
   }) async {
-    final sink = AccumulatorSink<hashes.Digest>();
-    final digest = hashes.sha256.startChunkedConversion(sink);
-    var bytes = 0;
-    await for (final chunk in file.openRead()) {
-      token?.check();
-      digest.add(chunk);
-      bytes += chunk.length;
-      if (onBytes != null) await onBytes(bytes);
+    final digest = RunningSha256(expectedBytes: size);
+    final source = await file.open();
+    try {
+      var bytes = 0;
+      while (true) {
+        final chunk = await source.read(1024 * 1024);
+        token.check();
+        if (chunk.isEmpty) break;
+        await digest.add(chunk);
+        token.check();
+        bytes += chunk.length;
+        await onBytes(bytes);
+      }
+      return await digest.close();
+    } finally {
+      digest.dispose();
+      await source.close();
     }
-    digest.close();
-    return sink.events.single.toString();
   }
 
   String _id(String prefix) {

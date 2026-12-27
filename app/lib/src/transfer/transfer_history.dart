@@ -681,20 +681,31 @@ class TransferHistoryRepository {
     await _writeTail;
     final batches = <PhoneTransferBatch>[];
     for (final raw in (await _storage.readAll()).values) {
-      try {
-        batches.add(
-          PhoneTransferBatch.fromJson(
-            (jsonDecode(raw) as Map).cast<Object?, Object?>(),
-          ),
-        );
-      } on Object {
-        // A corrupt record must not hide independent healthy batches.
-      }
+      final batch = _decode(raw);
+      if (batch != null) batches.add(batch);
     }
     batches.sort(
       (left, right) => right.createdAtMs.compareTo(left.createdAtMs),
     );
     return batches;
+  }
+
+  /// One batch, without decoding the rest of a history that only grows.
+  Future<PhoneTransferBatch?> loadBatch(String transferId) async {
+    await _writeTail;
+    final raw = (await _storage.readAll())[transferId];
+    return raw == null ? null : _decode(raw);
+  }
+
+  /// Null for a corrupt record, which must not hide the healthy ones.
+  static PhoneTransferBatch? _decode(String raw) {
+    try {
+      return PhoneTransferBatch.fromJson(
+        (jsonDecode(raw) as Map).cast<Object?, Object?>(),
+      );
+    } on Object {
+      return null;
+    }
   }
 
   Future<void> upsert(PhoneTransferBatch batch) {
