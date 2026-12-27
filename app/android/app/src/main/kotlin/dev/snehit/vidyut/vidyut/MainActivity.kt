@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.net.wifi.WifiManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -103,6 +104,13 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 handleTransferFileAction(call, result)
             }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Copies made for "Share" are only pruned by the next share, which may
+        // never come. They can hold half a gigabyte of the user's files.
+        fileActionExecutor.execute { pruneSharedStages() }
     }
 
     override fun onDestroy() {

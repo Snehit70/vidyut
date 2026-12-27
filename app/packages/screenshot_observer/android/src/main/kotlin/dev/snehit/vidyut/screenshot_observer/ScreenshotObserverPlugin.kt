@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
@@ -32,6 +33,7 @@ class ScreenshotObserverPlugin :
     private lateinit var methodChannel: MethodChannel
     private lateinit var eventChannel: EventChannel
     private lateinit var context: Context
+    private var sink: EventChannel.EventSink? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -46,6 +48,9 @@ class ScreenshotObserverPlugin :
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         methodChannel.setMethodCallHandler(null)
         eventChannel.setStreamHandler(null)
+        onCancel(null)
+        // The service isolate can die without calling stop.
+        ScreenshotWatcher.stopFor(this)
     }
 
     override fun onMethodCall(
@@ -60,7 +65,7 @@ class ScreenshotObserverPlugin :
                     // and report the detected level so #30 can drive recovery UX.
                     result.error("no-permission", level, null)
                 } else {
-                    ScreenshotWatcher.start(context)
+                    ScreenshotWatcher.start(context, this)
                     result.success(null)
                 }
             }
@@ -89,12 +94,15 @@ class ScreenshotObserverPlugin :
     // Only the service isolate listens (§6); the singleton fans events out to
     // whichever engine sinks are active.
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+        sink = events
         ScreenshotWatcher.addSink(events)
     }
 
+    // A cancelled sink ignores events rather than throwing, so the singleton
+    // cannot tell; without this it would hold every past engine.
     override fun onCancel(arguments: Any?) {
-        // The framework hands no sink to onCancel; the singleton drops sinks whose
-        // engine detached the next time it fans out. Nothing to do here.
+        sink?.let(ScreenshotWatcher::removeSink)
+        sink = null
     }
 }
 
@@ -106,19 +114,22 @@ class ScreenshotObserverPlugin :
  */
 object ScreenshotWatcher {
     private const val DEBOUNCE_MS = 500L
+    private const val MAX_DEBOUNCE_MS = 1500L
     private const val WINDOW_SECONDS = 30L
     private const val DEDUP_CAPACITY = 64
+
+    private val QUERY_TOKEN = Any()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sinks = CopyOnWriteArraySet<EventChannel.EventSink>()
 
     private var appContext: Context? = null
+    private var owner: Any? = null
     private var handlerThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var readerHandler: Handler? = null
     private var observer: ContentObserver? = null
     private var startWatermarkSeconds = 0L
-    private var debounceRunnable: Runnable? = null
 
     // Bounded LRU of the last emitted _IDs; the pending→final flip and MIUI's
     // coalesced re-queries dedup cleanly against stable row ids (spec §4.4).
@@ -133,15 +144,27 @@ object ScreenshotWatcher {
         sinks.add(sink)
     }
 
+    fun removeSink(sink: EventChannel.EventSink) {
+        sinks.remove(sink)
+    }
+
+    /** Stops watching if [owner] was the last plugin instance to start it. */
     @Synchronized
-    fun start(context: Context) {
+    fun stopFor(owner: Any) {
+        if (this.owner === owner) stop()
+    }
+
+    @Synchronized
+    fun start(context: Context, owner: Any) {
+        this.owner = owner
         if (observer != null) return // idempotent
         val app = context.applicationContext
         appContext = app
         // now() so a service restart never replays a screenshot taken before the
         // service came up; there is no catch-up scan on start (spec §4.3).
         startWatermarkSeconds = System.currentTimeMillis() / 1000
-        seenIds.clear()
+        synchronized(seenIds) { seenIds.clear() }
+        val debounce = BurstDebounce(DEBOUNCE_MS, MAX_DEBOUNCE_MS)
 
         val thread = HandlerThread("vidyut-screenshot-observer").apply { start() }
         handlerThread = thread
@@ -150,7 +173,7 @@ object ScreenshotWatcher {
 
         val obs = object : ContentObserver(handler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
-                onObserverChange(uri)
+                onObserverChange(handler, debounce, uri)
             }
         }
         observer = obs
@@ -165,23 +188,36 @@ object ScreenshotWatcher {
     fun stop() {
         observer?.let { appContext?.contentResolver?.unregisterContentObserver(it) }
         observer = null
-        debounceRunnable?.let { bgHandler?.removeCallbacks(it) }
-        debounceRunnable = null
+        owner = null
+        bgHandler?.removeCallbacksAndMessages(QUERY_TOKEN)
         handlerThread?.quitSafely()
         handlerThread = null
         bgHandler = null
-        seenIds.clear()
+        synchronized(seenIds) { seenIds.clear() }
     }
 
-    private fun onObserverChange(uri: Uri?) {
+    private fun onObserverChange(handler: Handler, debounce: BurstDebounce, uri: Uri?) {
         emitLog("screenshot onChange" + (uri?.let { " uri=$it" } ?: ""))
-        val handler = bgHandler ?: return
         // Debounce: a burst of notifications (pending insert, IS_PENDING flip,
         // MIUI coalescing) collapses into a single query (spec §4.1).
-        debounceRunnable?.let { handler.removeCallbacks(it) }
-        val runnable = Runnable { runQuery() }
-        debounceRunnable = runnable
-        handler.postDelayed(runnable, DEBOUNCE_MS)
+        val now = SystemClock.uptimeMillis()
+        val delay = debounce.onChange(now)
+        handler.removeCallbacksAndMessages(QUERY_TOKEN)
+        handler.postAtTime(
+            {
+                debounce.onQuery()
+                try {
+                    runQuery()
+                } catch (e: Exception) {
+                    // The media provider can die or drop the grant at any time.
+                    // Nothing else catches on this thread, so an exception here
+                    // would take the whole app down with it.
+                    emitLog("screenshot query failed: ${e.message ?: e.javaClass.simpleName}")
+                }
+            },
+            QUERY_TOKEN,
+            now + delay,
+        )
     }
 
     private fun runQuery() {
@@ -191,7 +227,6 @@ object ScreenshotWatcher {
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.RELATIVE_PATH,
             MediaStore.Images.Media.MIME_TYPE,
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.DATE_ADDED,
@@ -214,8 +249,6 @@ object ScreenshotWatcher {
                 cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val bucketCol =
                 cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val pathCol =
-                cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
             val mimeCol =
                 cursor.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
             val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
@@ -232,10 +265,9 @@ object ScreenshotWatcher {
                 val dateAdded = cursor.getLong(dateCol)
 
                 if (dateAdded < startWatermarkSeconds) continue
-                if (seenIds.containsKey(id)) continue
                 if (!isScreenshot(bucket, displayName)) continue
+                if (synchronized(seenIds) { seenIds.put(id, true) } != null) continue
 
-                seenIds[id] = true
                 fresh.add(ScreenshotRow(id, displayName, mime, size, dateAdded))
             }
         }

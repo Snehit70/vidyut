@@ -32,6 +32,9 @@
     <application
         android:label="vidyut"
         android:name="${applicationName}"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/vidyut_data_extraction_rules"
+        android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher">
         <!-- Lets flutter_foreground_task resolve the status bar small icon;
              it has no drawable-name API and reads the id from meta-data. -->

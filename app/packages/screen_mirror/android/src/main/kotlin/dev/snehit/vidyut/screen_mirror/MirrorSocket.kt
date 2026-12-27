@@ -2,9 +2,9 @@ package dev.snehit.vidyut.screen_mirror
 
 import android.util.Base64
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
@@ -28,12 +28,23 @@ internal class MirrorSocket(
     private val uri = URI(url)
     private val random = SecureRandom()
     private val socket = Socket()
-    private lateinit var output: BufferedOutputStream
+    private lateinit var output: OutputStream
     private lateinit var input: InputStream
     private val writeLock = ReentrantLock()
 
     @Volatile
     private var closed = false
+
+    /** When the write now in progress began, or 0 between writes. */
+    @Volatile
+    private var writeStartedNanos = 0L
+
+    /** How long the current write has been stuck on a full send buffer. */
+    val stalledMs: Long
+        get() {
+            val started = writeStartedNanos
+            return if (started == 0L) 0 else (System.nanoTime() - started) / 1_000_000
+        }
 
     fun connect(timeoutMs: Int) {
         require(uri.scheme == "ws") { "The mirror stream needs a ws:// URL." }
@@ -44,7 +55,7 @@ internal class MirrorSocket(
         socket.sendBufferSize = 256 * 1024
         socket.connect(InetSocketAddress(uri.host, port), timeoutMs)
         socket.soTimeout = timeoutMs
-        output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
+        output = socket.getOutputStream()
         input = BufferedInputStream(socket.getInputStream())
 
         val keyBytes = ByteArray(16).also(random::nextBytes)
@@ -85,9 +96,14 @@ internal class MirrorSocket(
         Thread(::readLoop, "vidyut-mirror-reader").apply { isDaemon = true }.start()
     }
 
-    /** Sends one binary message. Blocks while the socket's buffer is full. */
-    fun sendBinary(payload: ByteArray) {
-        sendFrame(OPCODE_BINARY, payload)
+    /**
+     * Sends [length] bytes of [frame], starting at [HEADROOM], as one binary
+     * message. The header goes in the headroom and the mask over the payload,
+     * so [frame] is overwritten and nothing is copied per frame. Blocks while
+     * the socket's buffer is full.
+     */
+    fun sendBinary(frame: ByteArray, length: Int) {
+        writeLock.withLock { writeFrame(OPCODE_BINARY, frame, length) }
     }
 
     /**
@@ -100,7 +116,7 @@ internal class MirrorSocket(
         if (closed) return
         if (::output.isInitialized && writeLock.tryLock()) {
             try {
-                writeFrame(OPCODE_CLOSE, byteArrayOf(0x03, 0xE8.toByte()))
+                writeControl(OPCODE_CLOSE, byteArrayOf(0x03, 0xE8.toByte()))
             } catch (_: IOException) {
                 // The socket is already gone.
             } finally {
@@ -110,36 +126,39 @@ internal class MirrorSocket(
         finish("phone_stopped")
     }
 
-    private fun sendFrame(opcode: Int, payload: ByteArray) {
-        writeLock.withLock { writeFrame(opcode, payload) }
+    private fun writeControl(opcode: Int, payload: ByteArray) {
+        val frame = ByteArray(HEADROOM + payload.size)
+        payload.copyInto(frame, HEADROOM)
+        writeFrame(opcode, frame, payload.size)
     }
 
     /** Writes one masked frame. The caller holds [writeLock]. */
-    private fun writeFrame(opcode: Int, payload: ByteArray) {
+    private fun writeFrame(opcode: Int, frame: ByteArray, length: Int) {
         if (closed) throw IOException("The mirror stream is closed.")
-        val mask = ByteArray(4).also(random::nextBytes)
-        val length = payload.size
-        val header = when {
-            length < 126 -> byteArrayOf((0x80 or opcode).toByte(), (0x80 or length).toByte())
-            length < 65536 -> byteArrayOf(
-                (0x80 or opcode).toByte(),
-                (0x80 or 126).toByte(),
-                (length ushr 8).toByte(),
-                length.toByte(),
-            )
-            else -> ByteArray(10).also {
-                it[0] = (0x80 or opcode).toByte()
-                it[1] = (0x80 or 127).toByte()
-                val long = length.toLong()
-                for (i in 0 until 8) it[2 + i] = (long ushr (56 - 8 * i)).toByte()
+        val lengthBytes = if (length < 126) 0 else if (length < 65536) 2 else 8
+        val start = HEADROOM - 4 - lengthBytes - 2
+        frame[start] = (0x80 or opcode).toByte()
+        frame[start + 1] = (
+            0x80 or when (lengthBytes) {
+                0 -> length
+                2 -> 126
+                else -> 127
             }
+        ).toByte()
+        for (i in 0 until lengthBytes) {
+            frame[start + 2 + i] = (length.toLong() ushr (8 * (lengthBytes - 1 - i))).toByte()
         }
-        val masked = ByteArray(length)
-        for (i in 0 until length) masked[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
-        output.write(header)
-        output.write(mask)
-        output.write(masked)
-        output.flush()
+        val mask = ByteArray(4).also(random::nextBytes)
+        mask.copyInto(frame, HEADROOM - 4)
+        for (i in 0 until length) {
+            frame[HEADROOM + i] = (frame[HEADROOM + i].toInt() xor mask[i and 3].toInt()).toByte()
+        }
+        writeStartedNanos = System.nanoTime() or 1L
+        try {
+            output.write(frame, start, HEADROOM + length - start)
+        } finally {
+            writeStartedNanos = 0L
+        }
     }
 
     private fun readLoop() {
@@ -167,7 +186,7 @@ internal class MirrorSocket(
                     }
                 }
                 when (opcode) {
-                    OPCODE_PING -> sendFrame(OPCODE_PONG, payload)
+                    OPCODE_PING -> writeLock.withLock { writeControl(OPCODE_PONG, payload) }
                     OPCODE_CLOSE -> {
                         if (payload.size > 2) reason = String(payload, 2, payload.size - 2, Charsets.UTF_8)
                         break
@@ -219,12 +238,14 @@ internal class MirrorSocket(
         return line.toString()
     }
 
-    private companion object {
-        const val WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-        const val OPCODE_BINARY = 0x2
-        const val OPCODE_CLOSE = 0x8
-        const val OPCODE_PING = 0x9
-        const val OPCODE_PONG = 0xA
-        const val MAX_CONTROL_BYTES = 64 * 1024L
+    companion object {
+        /** Room for the largest frame header: 2 bytes, an 8-byte length and the mask. */
+        const val HEADROOM = 14
+        private const val WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private const val OPCODE_BINARY = 0x2
+        private const val OPCODE_CLOSE = 0x8
+        private const val OPCODE_PING = 0x9
+        private const val OPCODE_PONG = 0xA
+        private const val MAX_CONTROL_BYTES = 64 * 1024L
     }
 }

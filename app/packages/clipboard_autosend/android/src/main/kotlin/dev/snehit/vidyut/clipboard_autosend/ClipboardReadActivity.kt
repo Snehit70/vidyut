@@ -23,13 +23,14 @@ class ClipboardReadActivity : Activity() {
     private var handled = false
     private var manualRequestId: Long? = null
     private val focusTimeout = Runnable {
-        val requestId = manualRequestId ?: return@Runnable
         if (handled) return@Runnable
         handled = true
-        ClipboardAutoSendWatcher.completeManualRead(
-            requestId,
-            status = "focusTimeout",
-        )
+        manualRequestId?.let {
+            ClipboardAutoSendWatcher.completeManualRead(
+                it,
+                status = "focusTimeout",
+            )
+        }
         finish()
     }
 
@@ -86,8 +87,10 @@ class ClipboardReadActivity : Activity() {
                 "Vidyut sending",
                 "Reading copied text...",
             )
-            handler.postDelayed(focusTimeout, MANUAL_FOCUS_TIMEOUT_MS)
         }
+        // The automatic read needs the limit too: an invisible window that never
+        // gets focus would otherwise sit on top and take the user's touches.
+        handler.postDelayed(focusTimeout, FOCUS_TIMEOUT_MS)
         // No layout: the window is transparent and immediately hands focus back.
     }
 
@@ -113,7 +116,7 @@ class ClipboardReadActivity : Activity() {
     }
 
     companion object {
-        private const val MANUAL_FOCUS_TIMEOUT_MS = 2_000L
+        private const val FOCUS_TIMEOUT_MS = 2_000L
         const val EXTRA_MANUAL_READ =
             "dev.snehit.vidyut.clipboard_autosend.extra.MANUAL_READ"
     }

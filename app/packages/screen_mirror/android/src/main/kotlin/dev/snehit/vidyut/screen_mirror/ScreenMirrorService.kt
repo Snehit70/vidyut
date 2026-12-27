@@ -26,9 +26,6 @@ import android.view.Display
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * Captures the screen and streams it to the laptop (ADR 0030).
@@ -66,6 +63,20 @@ class ScreenMirrorService : Service() {
     private var displayListener: DisplayManager.DisplayListener? = null
 
     private val queue = ArrayBlockingQueue<Frame>(QUEUE_FRAMES)
+
+    // A laptop that sleeps or leaves the network does not close the socket, and
+    // TCP takes many minutes to give up. Do not capture the screen that long.
+    private val stallCheck = object : Runnable {
+        override fun run() {
+            val open = socket
+            if (stopping || open == null) return
+            if (open.stalledMs > STALL_LIMIT_MS) {
+                finish("connection_lost")
+            } else {
+                main.postDelayed(this, STALL_CHECK_MS)
+            }
+        }
+    }
 
     private class Frame(val bytes: ByteArray, val key: Boolean)
 
@@ -141,6 +152,7 @@ class ScreenMirrorService : Service() {
             return
         }
         this.socket = socket
+        main.postDelayed(stallCheck, STALL_CHECK_MS)
         if (stopping) {
             // Stopped while connecting; release() ran before the socket existed.
             socket.close()
@@ -228,6 +240,11 @@ class ScreenMirrorService : Service() {
             setInteger(MediaFormat.KEY_BIT_RATE, size.bitRate)
             setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // KEY_FRAME_RATE only guides the bit rate. Without this cap a
+                // 120 Hz screen is encoded, sealed and sent at up to 120 fps.
+                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, FRAME_RATE.toFloat())
+            }
             // A still screen produces no frames; repeat the last one so the
             // laptop window catches up after a drop.
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
@@ -293,34 +310,38 @@ class ScreenMirrorService : Service() {
                 break
             }
             if (index < 0) continue
-            val buffer: ByteBuffer? = encoder.getOutputBuffer(index)
-            val bytes = ByteArray(info.size)
-            if (buffer != null && info.size > 0) {
-                buffer.position(info.offset)
-                buffer.get(bytes, 0, info.size)
-            }
             val flags = info.flags
+            val isConfig = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+            val isKey = (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+            // The stream config rides on every keyframe, so the player can
+            // start from any of them.
+            val prefix = if (isKey && !isConfig) config else null
+            var bytes = NO_BYTES
+            if (info.size > 0 && (isKey || isConfig || !waitingForKeyframe)) {
+                val buffer: ByteBuffer? = encoder.getOutputBuffer(index)
+                if (buffer != null) {
+                    val start = prefix?.size ?: 0
+                    bytes = ByteArray(start + info.size)
+                    prefix?.copyInto(bytes)
+                    buffer.position(info.offset)
+                    buffer.get(bytes, start, info.size)
+                }
+            }
             encoder.releaseOutputBuffer(index, false)
             if ((flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
             if (bytes.isEmpty()) continue
 
-            if ((flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+            if (isConfig) {
                 config = bytes
                 continue
             }
-            val isKey = (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
             if (isKey) {
-                // The stream config rides on every keyframe, so the player can
-                // start from any of them.
-                val sps = config
-                val frame = if (sps == null) bytes else sps + bytes
-                if (!queue.offer(Frame(frame, true))) {
+                val frame = Frame(bytes, true)
+                if (!queue.offer(frame)) {
                     queue.clear()
-                    queue.offer(Frame(frame, true))
+                    queue.offer(frame)
                 }
                 waitingForKeyframe = false
-            } else if (waitingForKeyframe) {
-                continue
             } else if (!queue.offer(Frame(bytes, false))) {
                 waitingForKeyframe = true
                 requestKeyframe(encoder)
@@ -337,17 +358,12 @@ class ScreenMirrorService : Service() {
 
     /** Seals frames in order and writes them to the socket. */
     private fun send(socket: MirrorSocket, key: ByteArray) {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        val secret = SecretKeySpec(key, "AES")
-        val nonce = ByteArray(12)
-        var counter = 0L
+        val sealer = FrameSealer(key, MirrorSocket.HEADROOM)
         try {
             while (!stopping) {
                 val frame = queue.poll(250, TimeUnit.MILLISECONDS) ?: continue
-                for (i in 0 until 8) nonce[4 + i] = (counter ushr (56 - 8 * i)).toByte()
-                cipher.init(Cipher.ENCRYPT_MODE, secret, GCMParameterSpec(128, nonce))
-                socket.sendBinary(cipher.doFinal(frame.bytes))
-                counter += 1
+                val length = sealer.seal(frame.bytes)
+                socket.sendBinary(sealer.buffer, length)
             }
         } catch (_: InterruptedException) {
         } catch (error: Exception) {
@@ -359,7 +375,9 @@ class ScreenMirrorService : Service() {
     }
 
     private fun fail(message: String) {
-        report(mapOf("state" to "failed", "message" to message))
+        // A connect that was still trying when the user tapped Stop fails
+        // later; that is not news.
+        if (!stopping) report(mapOf("state" to "failed", "message" to message))
         finishQuietly()
     }
 
@@ -380,6 +398,7 @@ class ScreenMirrorService : Service() {
         stopping = true
         running = false
         sender?.interrupt()
+        main.removeCallbacks(stallCheck)
         displayListener?.let { getSystemService(DisplayManager::class.java).unregisterDisplayListener(it) }
         displayListener = null
         // Closing sends a close frame, which is network I/O.
@@ -463,6 +482,9 @@ class ScreenMirrorService : Service() {
         private const val QUEUE_FRAMES = 6
         private const val FRAME_RATE = 30
         private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val STALL_CHECK_MS = 2_000L
+        private const val STALL_LIMIT_MS = 10_000L
+        private val NO_BYTES = ByteArray(0)
         private const val ACTION_STOP = "dev.snehit.vidyut.screen_mirror.STOP"
         internal const val EXTRA_RESULT_CODE = "resultCode"
         internal const val EXTRA_DATA = "data"

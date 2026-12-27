@@ -1,6 +1,7 @@
 package dev.snehit.vidyut.vidyut_files
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -9,11 +10,15 @@ import android.net.ConnectivityManager
 import android.os.CancellationSignal
 import android.os.Build
 import android.os.Environment
+import android.os.FileUtils
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.webkit.MimeTypeMap
@@ -26,21 +31,18 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
 import io.flutter.plugin.common.StandardMethodCodec
 import java.io.File
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.DataInputStream
-import java.io.DataOutputStream
-import java.io.RandomAccessFile
+import java.io.FileOutputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.KeyStore
-import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.UUID
 
 class VidyutFilesPlugin :
@@ -53,10 +55,22 @@ class VidyutFilesPlugin :
     private var activity: Activity? = null
     private var activityBinding: ActivityPluginBinding? = null
     private var pendingResult: MethodChannel.Result? = null
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    // Chunk reads and quick bookkeeping. Hashing or staging a large source must
+    // not hold up the chunks of the transfer that is already running.
+    private val readExecutor = Executors.newSingleThreadScheduledExecutor()
+    private val jobExecutor = Executors.newSingleThreadExecutor()
+
+    // Publishing copies a whole file, so it stays off the channel's own queue,
+    // where it would hold up every other call.
+    private val publishExecutor = Executors.newSingleThreadExecutor()
     private val engineAttached = AtomicBoolean(false)
-    private val stageCancellations = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
-    private val hashCancellations = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
+    private val stageOperations = ConcurrentHashMap<String, SourceOperation>()
+    private val hashOperations = ConcurrentHashMap<String, SourceOperation>()
+
+    // Both belong to readExecutor's thread.
+    private val sessions = SourceSessions(::openReader, SystemClock::elapsedRealtime)
+    private var sweepScheduled = false
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         engineAttached.set(true)
@@ -68,13 +82,19 @@ class VidyutFilesPlugin :
             binding.binaryMessenger.makeBackgroundTaskQueue()
         )
         channel.setMethodCallHandler(this)
-        cleanupPartialStages()
+        jobExecutor.execute { stages(context).clearLeftovers() }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         engineAttached.set(false)
         channel.setMethodCallHandler(null)
-        ioExecutor.shutdownNow()
+        // Nobody is left to take the results.
+        stageOperations.values.forEach(SourceOperation::cancel)
+        hashOperations.values.forEach(SourceOperation::cancel)
+        jobExecutor.shutdownNow()
+        publishExecutor.shutdown()
+        readExecutor.execute { sessions.close() }
+        readExecutor.shutdown()
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -127,7 +147,8 @@ class VidyutFilesPlugin :
                     result.error("bad-args", "Missing source URI.", null)
                     return
                 }
-                ioExecutor.execute {
+                reopenOnNextRead(uri.toString())
+                jobExecutor.execute {
                     try {
                         if (engineAttached.get()) result.success(probeSource(uri))
                     } catch (error: Exception) {
@@ -144,17 +165,18 @@ class VidyutFilesPlugin :
                     result.error("bad-args", "Missing source URI.", null)
                     return
                 }
-                val cancelled = AtomicBoolean(false)
-                hashCancellations[operationId] = cancelled
-                ioExecutor.execute {
+                val operation = SourceOperation()
+                hashOperations[operationId] = operation
+                reopenOnNextRead(uri.toString())
+                jobExecutor.execute {
                     try {
-                        if (engineAttached.get()) result.success(hashSource(uri.toString(), cancelled))
+                        if (engineAttached.get()) result.success(hashSource(uri.toString(), operation))
                     } catch (error: Exception) {
                         if (engineAttached.get()) {
                             result.error("source-unavailable", error.message, null)
                         }
                     } finally {
-                        hashCancellations.remove(operationId, cancelled)
+                        hashOperations.remove(operationId, operation)
                     }
                 }
             }
@@ -167,17 +189,31 @@ class VidyutFilesPlugin :
                     result.error("bad-args", "Invalid stage arguments.", null)
                     return
                 }
-                val cancelled = AtomicBoolean(false)
-                stageCancellations[operationId] = cancelled
-                ioExecutor.execute {
+                val operation = SourceOperation()
+                stageOperations[operationId] = operation
+                jobExecutor.execute {
                     try {
-                        if (engineAttached.get()) result.success(stageSource(Uri.parse(uri), maximumBytes, cancelled))
+                        if (engineAttached.get()) {
+                            val staged = stageSource(Uri.parse(uri), maximumBytes, operation)
+                            if (engineAttached.get()) {
+                                result.success(
+                                    mapOf(
+                                        "reference" to staged.reference,
+                                        "size" to staged.size,
+                                        "sha256" to staged.sha256,
+                                    ),
+                                )
+                            } else {
+                                // No history row will ever name this stage.
+                                stages(context).delete(staged.reference)
+                            }
+                        }
                     } catch (error: Exception) {
                         if (engineAttached.get()) {
                             result.error("source-stage-failed", error.message, null)
                         }
                     } finally {
-                        stageCancellations.remove(operationId, cancelled)
+                        stageOperations.remove(operationId, operation)
                     }
                 }
             }
@@ -185,7 +221,7 @@ class VidyutFilesPlugin :
                 val operationId = call.argument<String>("operationId")
                 if (operationId == null) result.error("bad-args", "Missing operation ID.", null)
                 else {
-                    stageCancellations[operationId]?.set(true)
+                    stageOperations[operationId]?.cancel()
                     result.success(null)
                 }
             }
@@ -193,7 +229,7 @@ class VidyutFilesPlugin :
                 val operationId = call.argument<String>("operationId")
                 if (operationId == null) result.error("bad-args", "Missing operation ID.", null)
                 else {
-                    hashCancellations[operationId]?.set(true)
+                    hashOperations[operationId]?.cancel()
                     result.success(null)
                 }
             }
@@ -206,7 +242,7 @@ class VidyutFilesPlugin :
                     result.error("bad-args", "Invalid source read arguments.", null)
                     return
                 }
-                ioExecutor.execute {
+                readExecutor.execute {
                     try {
                         if (engineAttached.get()) result.success(readSourceAt(uri.toString(), offset, length))
                     } catch (error: Exception) {
@@ -218,58 +254,34 @@ class VidyutFilesPlugin :
             }
             "releaseSource" -> {
                 val reference = call.argument<String>("uri")
-                if (reference?.startsWith(STAGE_PREFIX) == true) {
-                    ioExecutor.execute {
-                        try {
-                            deleteStage(reference)
-                        } finally {
-                            if (engineAttached.get()) result.success(null)
-                        }
+                readExecutor.execute {
+                    try {
+                        if (reference != null) releaseSource(reference)
+                    } catch (_: Exception) {
+                        // Releasing is cleanup; a source that is already gone
+                        // has nothing left to release.
+                    } finally {
+                        if (engineAttached.get()) result.success(null)
                     }
-                } else {
-                    if (reference?.startsWith("content://") == true) {
-                        val key = grantKey(reference)
-                        val count = preferences().getInt(key, 0)
-                        if (count <= 1) {
-                            preferences().edit().remove(key).apply()
-                            try {
-                                context.contentResolver.releasePersistableUriPermission(
-                                    Uri.parse(reference),
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                                )
-                            } catch (_: SecurityException) {
-                                // The provider may already have revoked it.
-                            }
-                        } else {
-                            preferences().edit().putInt(key, count - 1).apply()
-                        }
-                    }
-                    result.success(null)
                 }
             }
             "retainSource" -> {
                 val reference = call.argument<String>("uri")
-                if (reference?.startsWith("content://") == true) {
-                    val key = grantKey(reference)
-                    val count = preferences().getInt(key, 0)
-                    preferences().edit().putInt(key, count + 1).apply()
+                readExecutor.execute {
+                    if (reference?.startsWith("content://") == true) retainGrant(reference)
+                    if (engineAttached.get()) result.success(null)
                 }
-                result.success(null)
             }
             "discardSource" -> {
                 val reference = call.argument<String>("reference")
-                if (reference?.startsWith(STAGE_PREFIX) == true) {
-                    ioExecutor.execute {
-                        try {
-                            deleteStage(reference)
-                        } catch (_: Exception) {
-                            // Discarding an absent stage is a no-op.
-                        } finally {
-                            if (engineAttached.get()) result.success(null)
-                        }
+                readExecutor.execute {
+                    try {
+                        if (reference?.startsWith(StageStore.PREFIX) == true) releaseSource(reference)
+                    } catch (_: Exception) {
+                        // Discarding an absent stage is a no-op.
+                    } finally {
+                        if (engineAttached.get()) result.success(null)
                     }
-                } else {
-                    result.success(null)
                 }
             }
             "publish" -> {
@@ -285,12 +297,16 @@ class VidyutFilesPlugin :
                     result.error("bad-args", "Missing publish arguments.", null)
                     return
                 }
-                try {
-                    result.success(
-                        publish(File(sourcePath), filename, mime, modified, segments.orEmpty()),
-                    )
-                } catch (error: Exception) {
-                    result.error("publish-failed", error.message, null)
+                publishExecutor.execute {
+                    try {
+                        val destination =
+                            publish(File(sourcePath), filename, mime, modified, segments.orEmpty())
+                        if (engineAttached.get()) result.success(destination)
+                    } catch (error: Exception) {
+                        if (engineAttached.get()) {
+                            result.error("publish-failed", error.message, null)
+                        }
+                    }
                 }
             }
             else -> result.notImplemented()
@@ -303,8 +319,9 @@ class VidyutFilesPlugin :
             result.error("no-activity", "A visible Vidyut activity is required.", null)
             return
         }
-        pendingResult = result
-        host.startActivityForResult(
+        openPicker(
+            host,
+            result,
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
                     Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
@@ -320,8 +337,9 @@ class VidyutFilesPlugin :
             result.error("no-activity", "A visible Vidyut activity is required.", null)
             return
         }
-        pendingResult = result
-        host.startActivityForResult(
+        openPicker(
+            host,
+            result,
             Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType("*/*")
@@ -332,6 +350,17 @@ class VidyutFilesPlugin :
                 ),
             REQUEST_FILES
         )
+    }
+
+    private fun openPicker(host: Activity, result: MethodChannel.Result, intent: Intent, request: Int) {
+        pendingResult = result
+        try {
+            host.startActivityForResult(intent, request)
+        } catch (error: ActivityNotFoundException) {
+            // Some builds ship without the system picker.
+            pendingResult = null
+            result.error("no-picker", error.message, null)
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -357,7 +386,7 @@ class VidyutFilesPlugin :
                 )
                 return true
             }
-            ioExecutor.execute {
+            readExecutor.execute {
                 val files = uris.map { uri -> describePickedFile(uri, data.flags) }
                 if (engineAttached.get()) result.success(files)
             }
@@ -391,9 +420,7 @@ class VidyutFilesPlugin :
             try {
                 context.contentResolver.takePersistableUriPermission(uri, takeFlags)
                 persisted = true
-                val key = grantKey(uri.toString())
-                val count = preferences().getInt(key, 0)
-                preferences().edit().putInt(key, count + 1).apply()
+                retainGrant(uri.toString())
             } catch (error: Exception) {
                 grantError = error.javaClass.simpleName
             }
@@ -411,13 +438,37 @@ class VidyutFilesPlugin :
         }
     }
 
-    private fun cleanupPartialStages() {
-        val directory = File(context.filesDir, "vidyut-stages")
-        directory.listFiles()?.forEach { file ->
-            if (file.name.endsWith(".partial")) file.delete()
-            if (file.name.endsWith(".index")) {
-                val data = File(directory, file.name.removeSuffix(".index"))
-                if (!data.isFile) file.delete()
+    private fun retainGrant(uri: String) {
+        synchronized(grantLock) {
+            val key = grantKey(uri)
+            val count = preferences().getInt(key, 0)
+            preferences().edit().putInt(key, count + 1).apply()
+        }
+    }
+
+    /** Runs on [readExecutor], which holds the source's open reader. */
+    private fun releaseSource(reference: String) {
+        sessions.close(reference)
+        if (reference.startsWith(StageStore.PREFIX)) {
+            stages(context).delete(reference)
+            return
+        }
+        if (!reference.startsWith("content://")) return
+        synchronized(grantLock) {
+            val key = grantKey(reference)
+            val count = preferences().getInt(key, 0)
+            if (count > 1) {
+                preferences().edit().putInt(key, count - 1).apply()
+                return
+            }
+            preferences().edit().remove(key).apply()
+            try {
+                context.contentResolver.releasePersistableUriPermission(
+                    Uri.parse(reference),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (_: SecurityException) {
+                // The provider may already have revoked it.
             }
         }
     }
@@ -428,8 +479,8 @@ class VidyutFilesPlugin :
     }
 
     private fun probeSource(uri: Uri): Map<String, Any> {
-        if (uri.toString().startsWith(STAGE_PREFIX)) {
-            val size = stageSize(uri.toString())
+        if (uri.toString().startsWith(StageStore.PREFIX)) {
+            val size = stages(context).size(uri.toString())
             return mapOf("seekable" to true, "size" to size, "sizeKnown" to true)
         }
         val descriptor = openSource(uri)
@@ -465,293 +516,60 @@ class VidyutFilesPlugin :
         }
     }
 
-    private fun hashSource(reference: String, cancelled: AtomicBoolean): String {
-        if (reference.startsWith(STAGE_PREFIX)) return hashStage(reference, cancelled)
-        val uri = Uri.parse(reference)
+    private fun hashSource(reference: String, operation: SourceOperation): String {
+        if (reference.startsWith(StageStore.PREFIX)) {
+            return stages(context).hash(reference) { operation.cancelled }
+        }
         val digest = MessageDigest.getInstance("SHA-256")
-        val descriptor = openSource(uri)
+        val descriptor = openSource(Uri.parse(reference), operation.signal)
         ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
             val buffer = ByteArray(BUFFER_BYTES)
             while (true) {
-                check(!cancelled.get()) { "Source hashing cancelled." }
+                check(!operation.cancelled) { "Source hashing cancelled." }
                 val count = input.read(buffer)
                 if (count < 0) break
                 digest.update(buffer, 0, count)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return digest.digest().toHex()
     }
 
     private fun readSourceAt(reference: String, offset: Long, length: Int): ByteArray {
         if (length == 0) return ByteArray(0)
-        if (reference.startsWith(STAGE_PREFIX)) {
-            return readStageAt(reference, offset, length)
+        val bytes = sessions.readAt(reference, offset, length)
+        scheduleSweep()
+        return bytes
+    }
+
+    private fun openReader(reference: String): SourceReader =
+        if (reference.startsWith(StageStore.PREFIX)) {
+            stages(context).open(reference)
+        } else {
+            DescriptorReader(openSource(Uri.parse(reference)))
         }
-        val uri = Uri.parse(reference)
-        val descriptor = openSource(uri)
-        descriptor.use { pfd ->
-            Os.lseek(pfd.fileDescriptor, offset, OsConstants.SEEK_SET)
-            val bytes = ByteArray(length)
-            var total = 0
-            while (total < length) {
-                val count = Os.read(pfd.fileDescriptor, bytes, total, length - total)
-                if (count <= 0) break
-                total += count
-            }
-            return if (total == bytes.size) bytes else bytes.copyOf(total)
+
+    /**
+     * A probe or a hash decides what a transfer will send, so the reads after
+     * it must see the same file, not one an earlier transfer left open.
+     */
+    private fun reopenOnNextRead(reference: String) {
+        readExecutor.execute { sessions.close(reference) }
+    }
+
+    private fun scheduleSweep() {
+        if (sweepScheduled || readExecutor.isShutdown) return
+        sweepScheduled = true
+        val sweep = Runnable {
+            sweepScheduled = false
+            if (sessions.closeIdle()) scheduleSweep()
         }
+        readExecutor.schedule(sweep, SourceSessions.IDLE_MS, TimeUnit.MILLISECONDS)
     }
 
-    private fun stageSource(uri: Uri, maximumBytes: Long, cancelled: AtomicBoolean): Map<String, Any?> {
-        val directory = File(context.filesDir, "vidyut-stages")
-        check(directory.mkdirs() || directory.isDirectory) { "Could not create stage storage." }
-        val id = UUID.randomUUID().toString()
-        val partial = File(directory, "$id.partial")
-        val published = File(directory, id)
-        val indexPartial = File(directory, "$id.index.partial")
-        val index = File(directory, "$id.index")
-        val digest = MessageDigest.getInstance("SHA-256")
-        var total = 0L
-        var fileOffset = 0L
-        val indexEntries = mutableListOf<StageIndexEntry>()
-        try {
-            val descriptor = openSource(uri)
-            ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
-                DataOutputStream(BufferedOutputStream(partial.outputStream())).use { output ->
-                    val buffer = ByteArray(STAGE_BLOCK_BYTES)
-                    while (true) {
-                        check(!cancelled.get()) { "Source staging cancelled." }
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        indexEntries += StageIndexEntry(total, fileOffset)
-                        total += count
-                        check(total <= maximumBytes) { "Selected source exceeds the configured maximum." }
-                        digest.update(buffer, 0, count)
-                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                        cipher.init(Cipher.ENCRYPT_MODE, stageKey())
-                        val nonce = cipher.iv
-                        check(nonce.size == GCM_NONCE_BYTES) { "Unexpected GCM nonce length." }
-                        val encrypted = cipher.doFinal(buffer, 0, count)
-                        output.writeInt(count)
-                        output.write(nonce)
-                        output.writeInt(encrypted.size)
-                        output.write(encrypted)
-                        fileOffset += 4L + GCM_NONCE_BYTES + 4L + encrypted.size
-                    }
-                }
-            }
-            check(!cancelled.get()) { "Source staging cancelled." }
-            DataOutputStream(indexPartial.outputStream()).use { output ->
-                indexEntries.forEach { entry ->
-                    output.writeLong(entry.logicalOffset)
-                    output.writeLong(entry.fileOffset)
-                }
-            }
-            check(indexPartial.renameTo(index)) { "Could not publish staged source index." }
-            check(partial.renameTo(published)) { "Could not publish staged source." }
-            return mapOf(
-                "reference" to "$STAGE_PREFIX$id",
-                "size" to total,
-                "sha256" to digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) },
-            )
-        } catch (error: Exception) {
-            partial.delete()
-            published.delete()
-            indexPartial.delete()
-            index.delete()
-            throw error
+    private fun stageSource(uri: Uri, maximumBytes: Long, operation: SourceOperation): StagedSource =
+        ParcelFileDescriptor.AutoCloseInputStream(openSource(uri, operation.signal)).use { input ->
+            stages(context).write(input, maximumBytes) { operation.cancelled }
         }
-    }
-
-    private fun stageId(reference: String): String {
-        val id = reference.removePrefix(STAGE_PREFIX)
-        require(id.matches(Regex("[0-9a-fA-F-]{36}"))) { "Invalid managed stage reference." }
-        return id
-    }
-
-    private fun stageFile(reference: String): File {
-        val id = stageId(reference)
-        return File(File(context.filesDir, "vidyut-stages"), id).also {
-            check(it.isFile) { "Managed staged source is unavailable." }
-        }
-    }
-
-    private fun stageIndexFile(reference: String): File {
-        return File(File(context.filesDir, "vidyut-stages"), "${stageId(reference)}.index")
-    }
-
-    private fun deleteStage(reference: String) {
-        stageFile(reference).delete()
-        stageIndexFile(reference).delete()
-    }
-
-    private fun stageSize(reference: String): Long {
-        var total = 0L
-        DataInputStream(BufferedInputStream(stageFile(reference).inputStream())).use { input ->
-            while (true) {
-                val count = try { input.readInt() } catch (_: java.io.EOFException) { break }
-                input.skipBytes(GCM_NONCE_BYTES)
-                val encryptedSize = input.readInt()
-                input.skipNBytes(encryptedSize.toLong())
-                total += count
-            }
-        }
-        return total
-    }
-
-    private fun hashStage(reference: String, cancelled: AtomicBoolean): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        readStageBlocks(reference, cancelled) { bytes, count ->
-            digest.update(bytes, 0, count)
-            true
-        }
-        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-    }
-
-    private fun readStageAt(reference: String, offset: Long, length: Int): ByteArray {
-        require(offset >= 0) { "Offset must be non-negative." }
-        require(offset <= Long.MAX_VALUE - length) { "Source read exceeds the addressable range." }
-        val output = ByteArray(length)
-        if (length == 0) return output
-        val index = readStageIndex(reference)
-        if (index.isNotEmpty()) {
-            return readIndexedStageAt(reference, offset, length, index)
-        }
-        var outputOffset = 0
-        var logicalOffset = 0L
-        readStageBlocks(reference, block = { bytes, count ->
-            val blockStart = logicalOffset
-            val blockEnd = logicalOffset + count
-            val requestedStart = maxOf(offset, blockStart)
-            val requestedEnd = minOf(offset + length, blockEnd)
-            if (requestedStart < requestedEnd) {
-                val copy = (requestedEnd - requestedStart).toInt()
-                bytes.copyInto(output, outputOffset, (requestedStart - blockStart).toInt(), (requestedStart - blockStart).toInt() + copy)
-                outputOffset += copy
-            }
-            logicalOffset = blockEnd
-            outputOffset < output.size
-        })
-        return if (outputOffset == output.size) output else output.copyOf(outputOffset)
-    }
-
-    private fun readIndexedStageAt(
-        reference: String,
-        offset: Long,
-        length: Int,
-        index: List<StageIndexEntry>,
-    ): ByteArray {
-        val targetEnd = offset + length
-        var low = 0
-        var high = index.size - 1
-        var selected = 0
-        while (low <= high) {
-            val middle = (low + high) ushr 1
-            if (index[middle].logicalOffset <= offset) {
-                selected = middle
-                low = middle + 1
-            } else {
-                high = middle - 1
-            }
-        }
-        val output = ByteArray(length)
-        var outputOffset = 0
-        RandomAccessFile(stageFile(reference), "r").use { input ->
-            input.seek(index[selected].fileOffset)
-            var logicalOffset = index[selected].logicalOffset
-            while (logicalOffset < targetEnd) {
-                val count = input.readInt()
-                val nonce = ByteArray(GCM_NONCE_BYTES)
-                input.readFully(nonce)
-                val encryptedSize = input.readInt()
-                val encrypted = ByteArray(encryptedSize)
-                input.readFully(encrypted)
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, stageKey(), GCMParameterSpec(128, nonce))
-                val bytes = cipher.doFinal(encrypted)
-                check(bytes.size == count) { "Managed stage is corrupt." }
-                val blockStart = logicalOffset
-                val blockEnd = logicalOffset + count
-                val requestedStart = maxOf(offset, blockStart)
-                val requestedEnd = minOf(targetEnd, blockEnd)
-                if (requestedStart < requestedEnd) {
-                    val copy = (requestedEnd - requestedStart).toInt()
-                    bytes.copyInto(
-                        output,
-                        outputOffset,
-                        (requestedStart - blockStart).toInt(),
-                        (requestedStart - blockStart).toInt() + copy,
-                    )
-                    outputOffset += copy
-                }
-                logicalOffset = blockEnd
-            }
-        }
-        return if (outputOffset == output.size) output else output.copyOf(outputOffset)
-    }
-
-    private fun readStageBlocks(
-        reference: String,
-        cancelled: AtomicBoolean? = null,
-        block: (ByteArray, Int) -> Boolean,
-    ) {
-        DataInputStream(BufferedInputStream(stageFile(reference).inputStream())).use { input ->
-            while (true) {
-                check(cancelled?.get() != true) { "Source hashing cancelled." }
-                val count = try { input.readInt() } catch (_: java.io.EOFException) { break }
-                val nonce = ByteArray(GCM_NONCE_BYTES)
-                input.readFully(nonce)
-                val encryptedSize = input.readInt()
-                val encrypted = ByteArray(encryptedSize)
-                input.readFully(encrypted)
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, stageKey(), GCMParameterSpec(128, nonce))
-                val bytes = cipher.doFinal(encrypted)
-                check(bytes.size == count) { "Managed stage is corrupt." }
-                if (!block(bytes, count)) break
-            }
-        }
-    }
-
-    private fun readStageIndex(reference: String): List<StageIndexEntry> {
-        val file = stageIndexFile(reference)
-        if (!file.isFile) return emptyList()
-        val entries = mutableListOf<StageIndexEntry>()
-        DataInputStream(BufferedInputStream(file.inputStream())).use { input ->
-            while (true) {
-                try {
-                    entries += StageIndexEntry(input.readLong(), input.readLong())
-                } catch (_: java.io.EOFException) {
-                    break
-                }
-            }
-        }
-        return entries
-    }
-
-    private data class StageIndexEntry(
-        val logicalOffset: Long,
-        val fileOffset: Long,
-    )
-
-    private fun stageKey(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (!store.containsAlias(STAGE_KEY_ALIAS)) {
-            KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
-                init(
-                    KeyGenParameterSpec.Builder(
-                        STAGE_KEY_ALIAS,
-                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                    ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .setKeySize(256)
-                        .build(),
-                )
-                generateKey()
-            }
-        }
-        return (store.getKey(STAGE_KEY_ALIAS, null) as SecretKey)
-    }
 
     private fun selectedFilename(uri: Uri): String {
         // Do not query provider metadata on the picker callback path. A slow
@@ -827,27 +645,108 @@ class VidyutFilesPlugin :
         mime: String,
         folder: List<String>,
     ): String {
-        var root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: error("Configured destination is no longer available.")
+        val resolver = context.contentResolver
+        var parent = DocumentsContract.buildDocumentUriUsingTree(
+            treeUri,
+            DocumentsContract.getTreeDocumentId(treeUri),
+        )
+        var children = listChildren(parent)
         for (segment in folder) {
-            root = root.findFile(segment)?.takeIf { it.isDirectory }
-                ?: root.createDirectory(segment)
-                ?: error("Could not create folder $segment.")
+            val existing = children[segment]
+            if (existing?.isDirectory == true) {
+                parent = existing.uri
+                children = listChildren(parent)
+            } else {
+                parent = DocumentsContract.createDocument(
+                    resolver,
+                    parent,
+                    DocumentsContract.Document.MIME_TYPE_DIR,
+                    segment,
+                ) ?: error("Could not create folder $segment.")
+                children = emptyMap()
+            }
         }
-        val unique = uniqueName(filename) { root.findFile(it) != null }
-        val target = root.createFile(mime, ".$unique.vidyut-part")
+        val unique = uniqueName(filename) { it in children }
+        val target = DocumentsContract.createDocument(resolver, parent, mime, ".$unique.vidyut-part")
             ?: error("Could not create destination file.")
         try {
-            context.contentResolver.openOutputStream(target.uri, "w").use { output ->
+            resolver.openOutputStream(target, "w").use { output ->
                 requireNotNull(output) { "Could not open destination." }
-                source.inputStream().use { it.copyTo(output) }
+                copyDurably(source, output)
             }
-            check(target.renameTo(unique)) { "Could not finalize destination file." }
+            return DocumentsContract.renameDocument(resolver, target, unique)?.toString()
+                ?: error("Could not finalize destination file.")
         } catch (error: Exception) {
-            target.delete()
+            try {
+                DocumentsContract.deleteDocument(resolver, target)
+            } catch (_: Exception) {
+                // The original failure is the one to report.
+            }
             throw error
         }
-        return target.uri.toString()
+    }
+
+    private class TreeChild(val uri: Uri, val isDirectory: Boolean)
+
+    /**
+     * The entries of a picked folder by name, in one query.
+     * DocumentFile.findFile asks the provider once per entry instead, for every
+     * file published into the folder.
+     */
+    private fun listChildren(parent: Uri): Map<String, TreeChild> {
+        val children = HashMap<String, TreeChild>()
+        try {
+            context.contentResolver.query(
+                DocumentsContract.buildChildDocumentsUriUsingTree(
+                    parent,
+                    DocumentsContract.getDocumentId(parent),
+                ),
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(1) ?: continue
+                    if (name in children) continue
+                    children[name] = TreeChild(
+                        DocumentsContract.buildDocumentUriUsingTree(parent, cursor.getString(0)),
+                        cursor.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR,
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            // As with DocumentFile, a folder that cannot be listed counts as
+            // empty; the provider still keeps new names apart.
+        }
+        return children
+    }
+
+    /**
+     * Copies [source] and fsyncs the copy. The caller deletes the private
+     * source next, so the public file must already be on disk.
+     */
+    private fun copyDurably(source: File, output: OutputStream) {
+        source.inputStream().use { input ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Copies inside the kernel when both ends are files.
+                FileUtils.copy(input, output)
+            } else {
+                input.copyTo(output, BUFFER_BYTES)
+            }
+        }
+        output.flush()
+        val descriptor = (output as? FileOutputStream)?.fd ?: return
+        try {
+            Os.fsync(descriptor)
+        } catch (error: ErrnoException) {
+            // A provider may hand out a pipe, which cannot be synced.
+            if (error.errno != OsConstants.EINVAL) throw error
+        }
     }
 
     private fun publishToDownloads(
@@ -884,7 +783,7 @@ class VidyutFilesPlugin :
         try {
             resolver.openOutputStream(uri, "w").use { output ->
                 requireNotNull(output) { "Could not open Downloads entry." }
-                source.inputStream().use { it.copyTo(output) }
+                copyDurably(source, output)
             }
             resolver.update(
                 uri,
@@ -922,13 +821,74 @@ class VidyutFilesPlugin :
         private const val MAX_PICKED_FILES = 100
         private const val MAX_READ_BYTES = 1024 * 1024
         private const val BUFFER_BYTES = 256 * 1024
-        private const val STAGE_BLOCK_BYTES = 256 * 1024
-        private const val GCM_NONCE_BYTES = 12
         private const val DEFAULT_MAX_STAGE_BYTES = 1024L * 1024L * 1024L
-        private const val STAGE_PREFIX = "stage:"
         private const val STAGE_KEY_ALIAS = "vidyut-transfer-stage-v1"
         private const val KEY_TREE_URI = "destination_tree_uri"
+
+        // The app and the service each attach an engine, and both work on the
+        // same grants and stages.
+        private val grantLock = Any()
+
+        @Volatile
+        private var stageStore: StageStore? = null
+
+        private fun stages(context: Context): StageStore =
+            stageStore ?: synchronized(this) {
+                stageStore ?: StageStore(File(context.filesDir, "vidyut-stages")) { stageKey }
+                    .also { stageStore = it }
+            }
+
+        /** Looked up once: each lookup is several calls to the keystore. */
+        private val stageKey: SecretKey by lazy {
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (!store.containsAlias(STAGE_KEY_ALIAS)) {
+                KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+                    init(
+                        KeyGenParameterSpec.Builder(
+                            STAGE_KEY_ALIAS,
+                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                        ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                            .setKeySize(256)
+                            .build(),
+                    )
+                    generateKey()
+                }
+            }
+            store.getKey(STAGE_KEY_ALIAS, null) as SecretKey
+        }
     }
+}
+
+/** A hash or stage in progress, and the way to stop it. */
+private class SourceOperation {
+    /** Also ends an open that waits on a slow provider. */
+    val signal = CancellationSignal()
+
+    val cancelled: Boolean get() = signal.isCanceled
+
+    fun cancel() = signal.cancel()
+}
+
+private class DescriptorReader(private val descriptor: ParcelFileDescriptor) : SourceReader {
+    override fun readAt(offset: Long, length: Int): ByteArray {
+        val bytes = ByteArray(length)
+        var total = 0
+        while (total < length) {
+            val count = Os.pread(
+                descriptor.fileDescriptor,
+                bytes,
+                total,
+                length - total,
+                offset + total,
+            )
+            if (count <= 0) break
+            total += count
+        }
+        return if (total == length) bytes else bytes.copyOf(total)
+    }
+
+    override fun close() = descriptor.close()
 }
 
 /** A relative "/"-separated folder from Dart, checked again before use. */
