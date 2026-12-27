@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:screenshot_observer/screenshot_observer.dart';
@@ -83,7 +84,8 @@ class ScreenshotPushController {
     this.deviceId = 'phone',
     this.readAttempts = 3,
     this.readRetryDelay = const Duration(milliseconds: 300),
-    this.unfinishedReads = 15,
+    this.unfinishedReadDelay = const Duration(milliseconds: 40),
+    this.unfinishedReads = 30,
     this.stepTimeout = const Duration(seconds: 20),
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
@@ -101,10 +103,18 @@ class ScreenshotPushController {
   final int readAttempts;
   final Duration readRetryDelay;
 
-  /// How many reads may find the file still growing before it is skipped.
-  /// Growth shows the picture is being written, so these do not use up
-  /// [readAttempts].
+  /// The first wait before reading an unfinished file again. It doubles up to
+  /// four times this while the file stays the same.
+  final Duration unfinishedReadDelay;
+
+  /// How many reads may find the file unfinished before it is skipped. These do
+  /// not use up [readAttempts].
   final int unfinishedReads;
+
+  /// A phone that adds its own data after the picture never shows the end
+  /// marker, so a file is taken as it is once this many reads in a row find
+  /// nothing new.
+  static const _settledReads = 4;
 
   /// Bounds each platform call. A process freeze can drop a channel reply, and
   /// one lost reply would otherwise leave every later screenshot waiting (#35).
@@ -228,31 +238,36 @@ class ScreenshotPushController {
     Uint8List bytes;
     var attempts = 0;
     var failures = 0;
-    var growingReads = 0;
-    int? unfinishedBytes;
+    var unfinished = 0;
+    var unchanged = 0;
+    var lastLength = 0;
     while (true) {
       attempts += 1;
       try {
         bytes = await readImage(event.id).timeout(stepTimeout);
-        // MIUI can publish the row while the file is still being written, and
-        // half a picture must not reach the laptop. A phone that adds its own
-        // data after the picture never shows the end marker, so a file that has
-        // stopped growing is taken as it is.
-        final growing =
-            !ImageProbe.isComplete(bytes) && bytes.length != unfinishedBytes;
-        if (!growing) break;
-        growingReads += 1;
-        if (growingReads >= unfinishedReads) {
+        // The row can appear before the picture is written, and neither an
+        // empty file nor half a picture must reach the laptop.
+        if (ImageProbe.isComplete(bytes)) break;
+        unchanged = bytes.length == lastLength ? unchanged + 1 : 0;
+        lastLength = bytes.length;
+        if (bytes.isNotEmpty && unchanged >= _settledReads) break;
+        unfinished += 1;
+        if (unfinished >= unfinishedReads) {
           _log(
-            'Screenshot ${event.id} was still being written after '
-            '$attempts reads.',
+            'Screenshot ${event.id} was still unfinished after '
+            '$attempts reads (${bytes.length} bytes).',
             isError: true,
           );
           _skip(event.id, 'read_failed');
           return;
         }
-        unfinishedBytes = bytes.length;
-        await Future<void>.delayed(readRetryDelay);
+        if (_waiting != null) {
+          _skip(event.id, 'superseded');
+          return;
+        }
+        await Future<void>.delayed(
+          unfinishedReadDelay * (1 << min(unchanged, 2)),
+        );
       } on PlatformException catch (error) {
         failures += 1;
         if ((error.code == 'not-found' || error.code == 'io-error') &&
