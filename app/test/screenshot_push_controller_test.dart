@@ -269,6 +269,37 @@ void main() {
     expect(harness.published, isEmpty);
   });
 
+  test('pairing with another laptop drops the held frame', () async {
+    final harness = _Harness();
+    harness.attach();
+    harness.controller.handleEvent(_event(id: 14, detectedAt: 100));
+    await _waitUntil(
+      () => harness.logs.any((l) => l.startsWith('screenshot_held ')),
+    );
+
+    // Sealed for the first laptop, so the second could never open it.
+    final transport = _RecordingTransport(harness.published);
+    final connection = RelayConnection(
+      pairing: const PairingCode(
+        host: '192.168.1.11',
+        port: 17321,
+        secret: 'another-laptop',
+      ),
+      deviceId: 'phone',
+      transport: transport,
+    );
+    harness.controller.attachSession(
+      connection,
+      pairingSecret: 'another-laptop',
+    );
+    unawaited(connection.start());
+    transport.receive({'v': 1, 'kind': 'auth_ok'});
+    await _drain();
+
+    expect(harness.published, isEmpty);
+    expect(harness.logs, contains(startsWith('Pairing changed;')));
+  });
+
   test('drops events arriving before any session attached a secret', () async {
     final harness = _Harness();
 

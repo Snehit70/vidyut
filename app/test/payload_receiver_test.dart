@@ -406,6 +406,41 @@ void main() {
     );
   });
 
+  test('a text a newer copy replaced stays off the clipboard', () async {
+    final clipboard = FakeAndroidClipboard();
+    final storage = MemoryReceivedPayloadStorage();
+    final notifier = FakePayloadNotifier();
+    final repository = ReceivedTextRepository(storage);
+    await repository.saveLatest('newer', id: 'newer-id');
+    final frame = await textFrame('older');
+
+    final result =
+        await PayloadReceiver(
+          crypto: PayloadCrypto(),
+          clipboard: clipboard,
+          imageClipboard: FakeAndroidImageClipboard(),
+          notifier: notifier,
+          receivedTextRepository: repository,
+          receivedImageRepository: imageRepository(storage),
+        ).receive(
+          frame: frame,
+          pairingSecret: 'pairing-secret',
+          superseded: () => true,
+        );
+
+    expect(result.received, isTrue);
+    expect(clipboard.text, isNull);
+    expect(await repository.loadLatest(), 'newer');
+    // Activity can still copy it.
+    expect(await repository.loadById(frame.nonce), 'older');
+  });
+
+  test('an excerpt is short and never splits a character', () {
+    expect(activityExcerpt('short'), 'short');
+    final excerpt = activityExcerpt('😀' * (maxExcerptChars + 1));
+    expect(excerpt, '😀' * maxExcerptChars);
+  });
+
   test('receive controller handles frames from the relay stream', () async {
     final frames = StreamController<PayloadFrame>();
     final results = <PayloadReceiveResult>[];

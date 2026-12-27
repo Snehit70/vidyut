@@ -68,4 +68,35 @@ void main() {
       throwsA(isA<Object>()),
     );
   });
+
+  test('the worker isolate writes and reads the same wire format', () async {
+    const metadata = PayloadMetadata(
+      type: PayloadType.image,
+      mime: 'image/png',
+      origin: 'phone',
+      ts: 1800000100003,
+    );
+    final plaintext = List<int>.generate(4096, (index) => index % 256);
+    final inline = PayloadCrypto();
+    final worker = PayloadCrypto(workerCipherBytes: 1);
+
+    for (final (writer, reader) in [(worker, inline), (inline, worker)]) {
+      final frame = await writer.encrypt(
+        metadata: metadata,
+        plaintext: plaintext,
+        pairingSecret: 'pairing-secret',
+      );
+      expect(
+        await reader.decrypt(frame: frame, pairingSecret: 'pairing-secret'),
+        plaintext,
+      );
+      await expectLater(
+        reader.decrypt(
+          frame: frame.copyWith(mime: 'image/jpeg'),
+          pairingSecret: 'pairing-secret',
+        ),
+        throwsA(isA<Object>()),
+      );
+    }
+  });
 }

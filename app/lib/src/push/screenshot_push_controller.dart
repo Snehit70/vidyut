@@ -36,11 +36,11 @@ class _PendingFrame {
     required this.plaintextBytes,
     required this.detectedAtMs,
     required this.queuedAtMs,
+    required this.previewPath,
     this.displayName,
     this.mime,
     this.width,
     this.height,
-    this.previewPath,
   });
 
   final PayloadFrame frame;
@@ -50,7 +50,10 @@ class _PendingFrame {
   final String? mime;
   final int? width;
   final int? height;
-  final String? previewPath;
+
+  /// Completes once the preview file is written, or with null when it could
+  /// not be. Never fails.
+  final Future<String?> previewPath;
   final int detectedAtMs;
 
   /// When the frame entered the slot — the held-since mark for `heldForMs`.
@@ -80,6 +83,7 @@ class ScreenshotPushController {
     this.deviceId = 'phone',
     this.readAttempts = 3,
     this.readRetryDelay = const Duration(milliseconds: 300),
+    this.stepTimeout = const Duration(seconds: 20),
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
@@ -96,6 +100,10 @@ class ScreenshotPushController {
   final int readAttempts;
   final Duration readRetryDelay;
 
+  /// Bounds each platform call. A process freeze can drop a channel reply, and
+  /// one lost reply would otherwise leave every later screenshot waiting (#35).
+  final Duration stepTimeout;
+
   final DateTime Function() _clock;
 
   RelayConnection? _connection;
@@ -108,6 +116,10 @@ class ScreenshotPushController {
   _PendingFrame? _pending;
   ScreenshotEvent? _waiting;
   bool _processing = false;
+
+  /// Moves on when the work in hand must not go out any more, so a screenshot
+  /// still being read or encrypted is dropped along with a held one.
+  int _generation = 0;
   int _lastFrameTs = 0;
 
   /// Points the pipeline at the current connection. Called on every `_sync`,
@@ -119,6 +131,11 @@ class ScreenshotPushController {
     required String pairingSecret,
   }) {
     detachSession();
+    if (_pairingSecret != null && _pairingSecret != pairingSecret) {
+      // The held frame is sealed for the old laptop; the new one could never
+      // open it.
+      clearPending(reason: 'Pairing changed');
+    }
     _pairingSecret = pairingSecret;
     _connection = connection;
     _statusSubscription = connection.status.listen(_onStatus);
@@ -139,13 +156,15 @@ class ScreenshotPushController {
     _connected = false;
   }
 
-  /// Drops the held/queued work without publishing — the auto-push toggle
-  /// turned off (§7): a held frame must not surface minutes later.
-  void clearPending() {
-    if (_pending == null && _waiting == null) return;
+  /// Drops the held, queued and in-progress work without publishing: the
+  /// auto-push toggle turned off (§7) or clipboard sync was paused. A held
+  /// frame must not surface minutes later.
+  void clearPending({String reason = 'Auto-push off'}) {
+    if (_pending == null && _waiting == null && !_processing) return;
+    _generation += 1;
     _pending = null;
     _waiting = null;
-    _log('Auto-push off; pending screenshot frame cleared.');
+    _log('$reason; pending screenshot frame cleared.');
   }
 
   /// Entry point for observer events. Latest wins at every stage (§5): while
@@ -174,6 +193,10 @@ class ScreenshotPushController {
     _processing = true;
     try {
       await _readEncryptAndQueue(event);
+    } on Object catch (error) {
+      _log('Screenshot ${event.id} failed: $error', isError: true);
+      // Once held, the frame still goes out on the next connect.
+      if (_pending?.id != event.id) _skip(event.id, 'read_failed');
     } finally {
       _processing = false;
       final next = _waiting;
@@ -183,6 +206,7 @@ class ScreenshotPushController {
   }
 
   Future<void> _readEncryptAndQueue(ScreenshotEvent event) async {
+    final generation = _generation;
     final secret = _pairingSecret;
     if (secret == null) {
       // Never paired this service session: nothing to encrypt with. The
@@ -200,7 +224,7 @@ class ScreenshotPushController {
     while (true) {
       attempts += 1;
       try {
-        bytes = await readImage(event.id);
+        bytes = await readImage(event.id).timeout(stepTimeout);
         break;
       } on PlatformException catch (error) {
         if ((error.code == 'not-found' || error.code == 'io-error') &&
@@ -237,34 +261,32 @@ class ScreenshotPushController {
     _lastFrameTs = ts;
 
     final mime = event.mimeType.isEmpty ? 'image/png' : event.mimeType;
-    String? previewPath;
-    final persist = persistPreview;
-    if (persist != null) {
-      try {
-        previewPath = await persist(id: event.id, bytes: bytes, mime: mime);
-      } on Object {
-        previewPath = null;
-      }
-    }
     final probe = ImageProbe.fromBytes(bytes);
 
     final encryptStart = _nowMs();
-    final frame = await crypto.encrypt(
-      metadata: PayloadMetadata(
-        type: PayloadType.image,
-        mime: mime,
-        origin: deviceId,
-        ts: ts,
-      ),
-      plaintext: bytes,
-      pairingSecret: secret,
-    );
+    final frame = await crypto
+        .encrypt(
+          metadata: PayloadMetadata(
+            type: PayloadType.image,
+            mime: mime,
+            origin: deviceId,
+            ts: ts,
+          ),
+          plaintext: bytes,
+          pairingSecret: secret,
+        )
+        .timeout(stepTimeout);
     _event('screenshot_encrypted', {
       'nonce': frame.nonce,
       'ts': ts,
       'plaintextBytes': bytes.length,
       'encryptMs': _nowMs() - encryptStart,
     });
+
+    if (generation != _generation) {
+      _skip(event.id, 'cancelled');
+      return;
+    }
 
     // A newer screenshot arrived while this one encrypted: the finished frame
     // is not published (§5).
@@ -283,7 +305,8 @@ class ScreenshotPushController {
       mime: mime,
       width: probe.width,
       height: probe.height,
-      previewPath: previewPath,
+      // Written alongside the send: only Activity needs it, after the ack.
+      previewPath: _savePreview(event.id, bytes, mime),
       detectedAtMs: event.detectedAtEpochMillis,
       queuedAtMs: _nowMs(),
     );
@@ -292,6 +315,16 @@ class ScreenshotPushController {
       _sendPending(republish: false);
     } else {
       _event('screenshot_held', {'nonce': frame.nonce, 'ts': ts});
+    }
+  }
+
+  Future<String?> _savePreview(int id, Uint8List bytes, String mime) async {
+    try {
+      return await persistPreview
+          ?.call(id: id, bytes: bytes, mime: mime)
+          .timeout(stepTimeout);
+    } on Object {
+      return null;
     }
   }
 
@@ -338,28 +371,33 @@ class ScreenshotPushController {
     });
     final recorder = onActivity;
     if (recorder != null) {
-      unawaited(
-        Future<void>.sync(
-          () => recorder(
-            LastActivity(
-              direction: ActivityDirection.sent,
-              summary: 'screenshot (${formatBytes(pending.plaintextBytes)})',
-              counterpart: activityCounterpart(counterpart?.call()),
-              timestamp: _clock(),
-              payloadId: pending.frame.nonce,
-              title: _screenshotTitle(pending.displayName),
-              detail: formatMediaDetail(
-                bytes: pending.plaintextBytes,
-                mime: pending.mime,
-                width: pending.width,
-                height: pending.height,
-              ),
-              previewPath: pending.previewPath,
-            ),
-          ),
-        ),
-      );
+      unawaited(_recordSent(recorder, pending, sentAt: _clock()));
     }
+  }
+
+  Future<void> _recordSent(
+    PushActivityRecorder recorder,
+    _PendingFrame pending, {
+    required DateTime sentAt,
+  }) async {
+    final previewPath = await pending.previewPath;
+    await recorder(
+      LastActivity(
+        direction: ActivityDirection.sent,
+        summary: 'screenshot (${formatBytes(pending.plaintextBytes)})',
+        counterpart: activityCounterpart(counterpart?.call()),
+        timestamp: sentAt,
+        payloadId: pending.frame.nonce,
+        title: _screenshotTitle(pending.displayName),
+        detail: formatMediaDetail(
+          bytes: pending.plaintextBytes,
+          mime: pending.mime,
+          width: pending.width,
+          height: pending.height,
+        ),
+        previewPath: previewPath,
+      ),
+    );
   }
 
   void _onRelayEvent(RelayEvent event) {

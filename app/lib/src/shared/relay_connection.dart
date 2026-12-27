@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:web_socket_channel/io.dart';
@@ -111,14 +113,35 @@ class WebSocketRelayTransport implements RelayTransport {
   /// the backoff loop instead of hanging on OS SYN retries (D3).
   static const connectTimeout = Duration(seconds: 5);
 
-  static WebSocketRelayTransport connect(PairingCode pairing) {
-    return WebSocketRelayTransport._(
-      IOWebSocketChannel.connect(
-        Uri.parse('ws://${pairing.host}:${pairing.port}'),
-        pingInterval: pingInterval,
-        connectTimeout: connectTimeout,
-      ),
+  static WebSocketRelayTransport connect(
+    PairingCode pairing, {
+    Duration timeout = connectTimeout,
+  }) {
+    final channel = IOWebSocketChannel(
+      _open('ws://${pairing.host}:${pairing.port}', timeout),
     );
+    // The failure already arrives on [messages]; without this every failed
+    // connect is also reported as an unhandled error in the isolate.
+    channel.ready.ignore();
+    return WebSocketRelayTransport._(channel);
+  }
+
+  /// `IOWebSocketChannel.connect` only stops waiting on a timeout: the socket
+  /// behind it keeps retrying, and one that completes late stays open as a
+  /// second, unauthenticated connection. This one is abandoned for real.
+  static Future<WebSocket> _open(String url, Duration timeout) async {
+    final client = HttpClient();
+    final connecting = WebSocket.connect(url, customClient: client);
+    try {
+      final socket = await connecting.timeout(timeout);
+      return socket..pingInterval = pingInterval;
+    } on Object {
+      unawaited(
+        connecting.then<void>((socket) => socket.close(), onError: (_) {}),
+      );
+      client.close(force: true);
+      rethrow;
+    }
   }
 
   @override
@@ -166,6 +189,11 @@ class RelayConnection implements RelaySession {
   /// the hello advertises the actual cap.
   static const defaultMaxPayloadBytes = 25 * 1024 * 1024;
 
+  /// Messages at least this long, which means large payload frames, are parsed
+  /// on a worker isolate: the service and UI engines both run Dart on the
+  /// app's main thread, so parsing 30 MB of JSON there freezes the screen.
+  static const _offloadChars = 1024 * 1024;
+
   /// Bounds every await in [close]: a half-open socket (peer vanished during
   /// a process freeze) can leave cancel/close futures that never complete,
   /// and one poisoned future must not wedge the controller's teardown — and
@@ -195,6 +223,7 @@ class RelayConnection implements RelaySession {
   int? _maxPayloadBytes;
   Set<String> _relayFeatures = const {};
   bool _authenticated = false;
+  bool _socketDone = false;
   bool _telemetryWanted = false;
   final Random _random;
   String? _challenge;
@@ -279,6 +308,7 @@ class RelayConnection implements RelaySession {
         });
       },
       onDone: () {
+        _socketDone = true;
         // Close code tells a 1001 ping-timeout apart from a relay-initiated
         // close in the debug log (keepalive spec D7).
         final code = transport.closeCode;
@@ -397,7 +427,9 @@ class RelayConnection implements RelaySession {
   }
 
   Future<void> _handleMessage(Object? rawMessage) async {
-    var message = _decodeMessage(rawMessage);
+    var message = rawMessage is String && rawMessage.length >= _offloadChars
+        ? await _decodeOnWorker(rawMessage)
+        : _decodeMessage(rawMessage);
     final sealer = _sealer;
     if (sealer != null) {
       final kind = message['kind'];
@@ -448,6 +480,9 @@ class RelayConnection implements RelaySession {
         });
       case 'auth_ok':
         if (!await _verifyRelay(message)) return;
+        // Verifying is async, so the socket can close meanwhile. Reporting
+        // connected after offline would leave a dead session looking alive.
+        if (_socketDone) return;
         final health = RelayHealth.fromJson(message['health']);
         if (health != null) _health.add(health);
         _events.add(const RelayEvent('Auth accepted by relay.'));
@@ -561,7 +596,12 @@ class RelayConnection implements RelaySession {
     return true;
   }
 
-  Map<String, Object?> _decodeMessage(Object? rawMessage) {
+  /// Static so the closure sent to the worker holds only the message.
+  static Future<Map<String, Object?>> _decodeOnWorker(String rawMessage) {
+    return Isolate.run(() => _decodeMessage(rawMessage));
+  }
+
+  static Map<String, Object?> _decodeMessage(Object? rawMessage) {
     if (rawMessage is String) {
       final decoded = jsonDecode(rawMessage);
       if (decoded is Map<String, Object?>) return decoded;

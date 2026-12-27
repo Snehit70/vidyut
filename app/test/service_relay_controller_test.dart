@@ -855,6 +855,52 @@ void main() {
       );
     });
 
+    test('a sync step that fails retries through the backoff', () async {
+      var settingsLoads = 0;
+      final harness = _Harness(
+        pairing: pairing,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+        loadSettings: () async {
+          settingsLoads += 1;
+          if (settingsLoads == 1) throw StateError('storage is locked');
+          return const AppSettings();
+        },
+      );
+
+      await harness.controller.start();
+      await _waitUntil(() => harness.transports.length == 1);
+      await harness.controller.stop();
+    });
+
+    test('watchdog still recovers after resting while connected', () async {
+      var settingsLoads = 0;
+      final harness = _Harness(
+        pairing: pairing,
+        reconnectBackoff: const [Duration(milliseconds: 20)],
+        watchdogInterval: const Duration(milliseconds: 30),
+        syncStallTimeout: const Duration(milliseconds: 80),
+        syncStepTimeout: const Duration(minutes: 5),
+        loadSettings: () {
+          settingsLoads += 1;
+          // The pass after the lost connection never gets its reply.
+          if (settingsLoads == 2) return Completer<AppSettings>().future;
+          return Future.value(const AppSettings());
+        },
+      );
+
+      await harness.controller.start();
+      harness.transports.single.receive({'v': 1, 'kind': 'auth_ok'});
+      await _drain();
+      // Long enough for the watchdog to find nothing to do and switch off.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      await harness.transports.single.drop();
+      await _waitUntil(() => harness.transports.length == 2);
+
+      expect(settingsLoads, 3);
+      await harness.controller.stop();
+    });
+
     test('watchdog stays quiet while unpaired', () async {
       final harness = _Harness(
         pairing: null,
