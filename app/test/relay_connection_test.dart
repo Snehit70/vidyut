@@ -347,43 +347,46 @@ void main() {
     expect(connection.maxPayloadBytes, 4096);
   });
 
-  test('asks for telemetry only while wanted on a relay that offers it', () async {
-    final transport = FakeRelayTransport();
-    final sent = <Map<String, Object?>>[];
-    transport.sent.listen(sent.add);
-    final connection = RelayConnection(
-      pairing: const PairingCode(
-        host: '127.0.0.1',
-        port: 17321,
-        secret: 'pairing-secret',
-      ),
-      deviceId: 'phone',
-      transport: transport,
-    );
-    connection.telemetryWanted = true;
+  test(
+    'asks for telemetry only while wanted on a relay that offers it',
+    () async {
+      final transport = FakeRelayTransport();
+      final sent = <Map<String, Object?>>[];
+      transport.sent.listen(sent.add);
+      final connection = RelayConnection(
+        pairing: const PairingCode(
+          host: '127.0.0.1',
+          port: 17321,
+          secret: 'pairing-secret',
+        ),
+        deviceId: 'phone',
+        transport: transport,
+      );
+      connection.telemetryWanted = true;
 
-    await connection.start();
-    transport.receive({
-      'v': 1,
-      'kind': 'hello',
-      'challenge': 'relay-challenge',
-      'maxPayloadBytes': 4096,
-      'features': ['telemetry_subscribe'],
-    });
-    await pumpEventQueue();
-    expect(sent.single['features'], contains('telemetry_subscribe'));
+      await connection.start();
+      transport.receive({
+        'v': 1,
+        'kind': 'hello',
+        'challenge': 'relay-challenge',
+        'maxPayloadBytes': 4096,
+        'features': ['telemetry_subscribe'],
+      });
+      await pumpEventQueue();
+      expect(sent.single['features'], contains('telemetry_subscribe'));
 
-    transport.receive({'v': 1, 'kind': 'auth_ok'});
-    await pumpEventQueue();
-    connection.telemetryWanted = false;
-    connection.telemetryWanted = false;
-    await pumpEventQueue();
+      transport.receive({'v': 1, 'kind': 'auth_ok'});
+      await pumpEventQueue();
+      connection.telemetryWanted = false;
+      connection.telemetryWanted = false;
+      await pumpEventQueue();
 
-    expect(sent.skip(1), [
-      {'v': 1, 'kind': 'telemetry_subscribe', 'active': true},
-      {'v': 1, 'kind': 'telemetry_subscribe', 'active': false},
-    ]);
-  });
+      expect(sent.skip(1), [
+        {'v': 1, 'kind': 'telemetry_subscribe', 'active': true},
+        {'v': 1, 'kind': 'telemetry_subscribe', 'active': false},
+      ]);
+    },
+  );
 
   test('never sends a telemetry subscription to an older relay', () async {
     final transport = FakeRelayTransport();
@@ -571,56 +574,83 @@ void main() {
       expect(await relay.open(sent.last), control);
     });
 
-    test('browses only on a sealed session whose relay shares folders', () async {
-      final shared = connect();
-      final results = <Map<String, Object?>>[];
-      shared.browseResults.listen(results.add);
-      await shared.start();
-      final relay = (await handshake(
-        relayFeatures: const ['relay_proof', 'sealed_control', 'browse_files'],
-      ))!;
-      expect(shared.canBrowse, isTrue);
+    test('a message sent just before closing still goes out', () async {
+      final connection = connect();
+      await connection.start();
+      final relay = (await handshake())!;
 
-      const request = {
+      const control = {
         'v': 1,
-        'kind': 'browse_list',
-        'requestId': 'browse-request-0001',
+        'kind': 'transfer_cancel',
+        'transferId': 'transfer-1',
       };
-      shared.sendBrowse(request);
-      await pumpEventQueue();
-      expect(await relay.open(sent.last), request);
-      expect(
-        () => shared.sendBrowse({'v': 1, 'kind': 'transfer_cancel'}),
-        throwsFormatException,
-      );
+      connection.sendTransferControl(control);
+      await connection.close();
 
-      transport.receive(
-        await relay.seal({
-          'v': 1,
-          'kind': 'browse_result',
-          'requestId': 'browse-request-0001',
-          'ok': true,
-          'roots': <Object?>[],
-        }),
-      );
-      await pumpEventQueue();
-      expect(results.single['requestId'], 'browse-request-0001');
-      expect(statuses.last, ConnectionStatus.connected);
-
-      final notShared = connect();
-      await notShared.start();
-      await handshake();
-      expect(notShared.canBrowse, isFalse);
-      expect(() => notShared.sendBrowse(request), throwsStateError);
-
-      final unsealed = connect();
-      await unsealed.start();
-      await handshake(
-        features: const [],
-        relayFeatures: const ['relay_proof', 'sealed_control', 'browse_files'],
-      );
-      expect(unsealed.canBrowse, isFalse);
+      expect(await relay.open(sent.last), control);
     });
+
+    test(
+      'browses only on a sealed session whose relay shares folders',
+      () async {
+        final shared = connect();
+        final results = <Map<String, Object?>>[];
+        shared.browseResults.listen(results.add);
+        await shared.start();
+        final relay = (await handshake(
+          relayFeatures: const [
+            'relay_proof',
+            'sealed_control',
+            'browse_files',
+          ],
+        ))!;
+        expect(shared.canBrowse, isTrue);
+
+        const request = {
+          'v': 1,
+          'kind': 'browse_list',
+          'requestId': 'browse-request-0001',
+        };
+        shared.sendBrowse(request);
+        await pumpEventQueue();
+        expect(await relay.open(sent.last), request);
+        expect(
+          () => shared.sendBrowse({'v': 1, 'kind': 'transfer_cancel'}),
+          throwsFormatException,
+        );
+
+        transport.receive(
+          await relay.seal({
+            'v': 1,
+            'kind': 'browse_result',
+            'requestId': 'browse-request-0001',
+            'ok': true,
+            'roots': <Object?>[],
+          }),
+        );
+        await pumpEventQueue();
+        expect(results.single['requestId'], 'browse-request-0001');
+        expect(statuses.last, ConnectionStatus.connected);
+
+        final notShared = connect();
+        await notShared.start();
+        await handshake();
+        expect(notShared.canBrowse, isFalse);
+        expect(() => notShared.sendBrowse(request), throwsStateError);
+
+        final unsealed = connect();
+        await unsealed.start();
+        await handshake(
+          features: const [],
+          relayFeatures: const [
+            'relay_proof',
+            'sealed_control',
+            'browse_files',
+          ],
+        );
+        expect(unsealed.canBrowse, isFalse);
+      },
+    );
 
     test('asks for a screen mirror only when the relay offers one', () async {
       final mirroring = connect();

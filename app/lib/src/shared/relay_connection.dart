@@ -403,6 +403,8 @@ class RelayConnection implements RelaySession {
   @override
   Future<void> close() async {
     await _guardedClose(_subscription?.cancel());
+    // Sealing takes a moment; a cancel sent just before this must still go out.
+    await _guardedClose(_outbound);
     await _guardedClose(transport.close());
     await _guardedClose(_status.close());
     await _guardedClose(_payloads.close());
