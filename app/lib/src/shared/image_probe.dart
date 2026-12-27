@@ -28,8 +28,13 @@ class ImageProbe {
       if (length <= 0) return const ImageProbe();
       final raf = file.openSync();
       try {
-        final toRead = math.min(length, 512 * 1024);
-        return ImageProbe.fromBytes(raf.readSync(toRead));
+        // The size sits in the first few KB unless a JPEG carries a large
+        // embedded preview, and this read blocks the caller.
+        final head = raf.readSync(math.min(length, 32 * 1024));
+        final probe = ImageProbe.fromBytes(head);
+        if (probe.width != null || length <= head.length) return probe;
+        raf.setPositionSync(0);
+        return ImageProbe.fromBytes(raf.readSync(math.min(length, 512 * 1024)));
       } finally {
         raf.closeSync();
       }

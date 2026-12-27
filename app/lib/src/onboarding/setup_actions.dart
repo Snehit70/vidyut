@@ -4,6 +4,7 @@ import 'package:permission_handler/permission_handler.dart' as ph;
 import 'package:screenshot_observer/screenshot_observer.dart';
 
 import '../pairing/pairing_repository.dart';
+import '../settings/app_settings.dart';
 import '../settings/app_settings_repository.dart';
 import 'setup_status.dart';
 
@@ -114,17 +115,38 @@ class SetupStatusLoader {
   final PairingRepository pairingRepository;
 
   Future<SetupStatus> load() async {
-    final isMiui = await actions.isMiui();
+    // Each probe is its own trip to the platform and none depends on another
+    // but the Xiaomi flags.
+    final (
+      (isMiui, miuiFlags),
+      notificationsGranted,
+      photosAccess,
+      batteryExempt,
+      pairing,
+      onboardingComplete,
+    ) = await (
+      _miui(),
+      actions.notificationsGranted(),
+      actions.photosAccess(),
+      actions.batteryExempt(),
+      pairingRepository.load(),
+      settingsRepository.onboardingComplete(),
+    ).wait;
     return SetupStatus(
-      notificationsGranted: await actions.notificationsGranted(),
-      photosAccess: await actions.photosAccess(),
-      batteryExempt: await actions.batteryExempt(),
+      notificationsGranted: notificationsGranted,
+      photosAccess: photosAccess,
+      batteryExempt: batteryExempt,
       isMiui: isMiui,
-      miuiFlags: isMiui
-          ? await settingsRepository.loadMiuiSetupFlags()
-          : const {},
-      paired: await pairingRepository.load() != null,
-      onboardingComplete: await settingsRepository.onboardingComplete(),
+      miuiFlags: miuiFlags,
+      paired: pairing != null,
+      onboardingComplete: onboardingComplete,
     );
+  }
+
+  Future<(bool, Map<MiuiSetupFlag, bool>)> _miui() async {
+    if (!await actions.isMiui()) {
+      return (false, const <MiuiSetupFlag, bool>{});
+    }
+    return (true, await settingsRepository.loadMiuiSetupFlags());
   }
 }

@@ -54,16 +54,43 @@ bool _needsAttention(PhoneTransferBatch batch) => switch (batch.status) {
 Map<String, List<PhoneTransferBatch>> _groupByDate(
   Iterable<PhoneTransferBatch> batches,
 ) {
+  final now = DateTime.now();
   final grouped = <String, List<PhoneTransferBatch>>{};
   for (final batch in batches) {
-    grouped.putIfAbsent(_dateGroup(batch.createdAtMs), () => []).add(batch);
+    grouped
+        .putIfAbsent(_dateGroup(batch.createdAtMs, now), () => [])
+        .add(batch);
   }
   return grouped;
 }
 
-String _dateGroup(int timestampMs) {
+/// Whether [a] and [b] look the same in the list. Byte counts move with every
+/// few megabytes sent and belong to the live card alone.
+bool _sameRow(PhoneTransferBatch a, PhoneTransferBatch b) {
+  if (a.status != b.status ||
+      a.direction != b.direction ||
+      a.createdAtMs != b.createdAtMs ||
+      a.files.length != b.files.length) {
+    return false;
+  }
+  for (final (index, before) in a.files.indexed) {
+    final after = b.files[index];
+    if (before.status != after.status ||
+        before.filename != after.filename ||
+        before.size != after.size ||
+        before.errorCode != after.errorCode ||
+        before.errorDetail != after.errorDetail ||
+        before.destinationPath != after.destinationPath ||
+        before.sourceReference?.reference != after.sourceReference?.reference) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String _dateGroup(int timestampMs, DateTime now) {
   final date = DateTime.fromMillisecondsSinceEpoch(timestampMs).toLocal();
-  final days = _calendarDayDifference(DateTime.now(), date);
+  final days = _calendarDayDifference(now, date);
   if (days == 0) return 'Today';
   if (days == 1) return 'Yesterday';
   if (days > 1 && days < 7) return 'Earlier this week';
@@ -168,6 +195,7 @@ class _TransferRow extends StatelessWidget {
     this.onRetry,
     this.onCancel,
     this.onOpenSettings,
+    this.offersDetails,
     this.onDetails,
     this.onLongPress,
     this.selected = false,
@@ -178,8 +206,10 @@ class _TransferRow extends StatelessWidget {
   final VoidCallback onRemove;
   final VoidCallback onTap;
 
-  /// Set when a tap does something other than show the details, so the menu
-  /// keeps a way to them.
+  /// Whether a tap does something other than show the details, so the menu
+  /// keeps a way to them. Asked when the menu opens, since the answer can take
+  /// a look at the file itself.
+  final bool Function()? offersDetails;
   final VoidCallback? onDetails;
   final VoidCallback? onRetry;
   final VoidCallback? onCancel;
@@ -279,7 +309,12 @@ class _TransferRow extends StatelessWidget {
               // A finished transfer needs no badge; only the others say why.
               if (batch.status != PhoneTransferStatus.completed) ...[
                 const SizedBox(width: 8),
-                Icon(status.icon, color: status.color, size: 22),
+                Icon(
+                  status.icon,
+                  color: status.color,
+                  size: 22,
+                  semanticLabel: _statusLabel(batch.status),
+                ),
               ],
               if (!selectionMode)
                 PopupMenuButton<String>(
@@ -292,7 +327,7 @@ class _TransferRow extends StatelessWidget {
                     if (value == 'settings') onOpenSettings?.call();
                   },
                   itemBuilder: (_) => [
-                    if (onDetails != null)
+                    if (offersDetails?.call() ?? false)
                       const PopupMenuItem(
                         value: 'details',
                         child: Text('Details'),
@@ -399,141 +434,183 @@ class _BatchDetailsSheet extends StatelessWidget {
     final firstFile = batch.files.isEmpty ? null : batch.files.first;
     final size = batch.files.fold<int>(0, (sum, item) => sum + item.size);
     final status = _statusVisual(context, batch.status);
+    final completed = batch.files
+        .where((file) => file.status == PhoneTransferStatus.completed)
+        .toList();
+    // A pull can hold a thousand files, so past a couple of screens' worth
+    // their actions are built, and the files looked at, as they scroll into
+    // view.
+    final lazy = completed.length > 20;
     return SafeArea(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _BatchLeading(batch: batch),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
+      child: CustomScrollView(
+        shrinkWrap: true,
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        batch.files.length == 1
-                            ? firstFile!.filename
-                            : '${batch.files.length} files',
-                        style: Theme.of(context).textTheme.headlineMedium,
-                      ),
-                      const SizedBox(height: 8),
-                      _StatusBadge(
-                        label: _statusLabel(batch.status),
-                        color: status.color,
-                        background: status.background,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '${_bytes(size)} · ${_directionLabel(batch.direction)} · ${_dateGroup(batch.createdAtMs)}, ${_timeLabel(context, batch.createdAtMs)}',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
+                      _BatchLeading(batch: batch),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              batch.files.length == 1
+                                  ? firstFile!.filename
+                                  : '${batch.files.length} files',
+                              style: Theme.of(context).textTheme.headlineMedium,
+                            ),
+                            const SizedBox(height: 8),
+                            _StatusBadge(
+                              label: _statusLabel(batch.status),
+                              color: status.color,
+                              background: status.background,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '${_bytes(size)} · ${_directionLabel(batch.direction)} · ${_dateGroup(batch.createdAtMs, DateTime.now())}, ${_timeLabel(context, batch.createdAtMs)}',
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
                         ),
                       ),
                     ],
                   ),
-                ),
-              ],
+                  const SizedBox(height: 20),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: scheme.secondaryContainer,
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: ListTile(
+                      leading: CircleAvatar(
+                        backgroundColor: scheme.primaryContainer,
+                        foregroundColor: scheme.onPrimaryContainer,
+                        child: const Icon(Icons.laptop_mac_outlined),
+                      ),
+                      title: Text(_savedLocationLabel(batch)),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+              ),
             ),
-            const SizedBox(height: 20),
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: scheme.secondaryContainer,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: ListTile(
-                leading: CircleAvatar(
-                  backgroundColor: scheme.primaryContainer,
-                  foregroundColor: scheme.onPrimaryContainer,
-                  child: const Icon(Icons.laptop_mac_outlined),
-                ),
-                title: Text(_savedLocationLabel(batch)),
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 24),
+            sliver: lazy
+                ? SliverList.builder(
+                    itemCount: completed.length,
+                    itemBuilder: (context, index) =>
+                        _fileActions(context, completed[index]),
+                  )
+                : SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final file in completed)
+                          _fileActions(context, file),
+                      ],
+                    ),
+                  ),
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (onRetry != null)
+                    _DetailAction(
+                      icon: Icons.refresh,
+                      label: 'Retry',
+                      onTap: () {
+                        Navigator.pop(context);
+                        onRetry!();
+                      },
+                      color: scheme.primary,
+                    ),
+                  if (batch.files.any(
+                        (item) => item.errorCode == 'file_too_large',
+                      ) &&
+                      onOpenSettings != null)
+                    _DetailAction(
+                      icon: Icons.settings_outlined,
+                      label: 'Open transfer settings',
+                      onTap: () {
+                        Navigator.pop(context);
+                        onOpenSettings!();
+                      },
+                    ),
+                  if (_canRemoveFromHistory(batch)) ...[
+                    const Divider(height: 24),
+                    _DetailAction(
+                      icon: Icons.delete_outline,
+                      label: 'Remove from history',
+                      color: scheme.error,
+                      onTap: onRemove,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Removing history does not delete the file.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
-            const SizedBox(height: 12),
-            if (batch.files.any(
-              (file) => file.status == PhoneTransferStatus.completed,
-            ))
-              for (final file in batch.files.where(
-                (file) => file.status == PhoneTransferStatus.completed,
-              )) ...[
-                if (batch.files.length > 1)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8, bottom: 4),
-                    child: Text(
-                      file.filename,
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                  ),
-                if (onOpenFile != null &&
-                    (canUseFileAction?.call(file) ?? true))
-                  _DetailAction(
-                    icon: Icons.open_in_new,
-                    label: 'Open',
-                    onTap: () => unawaited(
-                      _runAction(context, 'Open', onOpenFile, file),
-                    ),
-                  ),
-                if (onShareFile != null &&
-                    (canUseFileAction?.call(file) ?? true))
-                  _DetailAction(
-                    icon: Icons.share_outlined,
-                    label: 'Share',
-                    onTap: () => unawaited(
-                      _runAction(context, 'Share', onShareFile, file),
-                    ),
-                  ),
-                if (onSendAgain != null && canSendAgain?.call(file) == true)
-                  _DetailAction(
-                    icon: Icons.send_outlined,
-                    label: 'Send again',
-                    onTap: () => unawaited(
-                      _runAction(context, 'Send again', onSendAgain, file),
-                    ),
-                  ),
-              ],
-            if (onRetry != null)
-              _DetailAction(
-                icon: Icons.refresh,
-                label: 'Retry',
-                onTap: () {
-                  Navigator.pop(context);
-                  onRetry!();
-                },
-                color: scheme.primary,
-              ),
-            if (batch.files.any((item) => item.errorCode == 'file_too_large') &&
-                onOpenSettings != null)
-              _DetailAction(
-                icon: Icons.settings_outlined,
-                label: 'Open transfer settings',
-                onTap: () {
-                  Navigator.pop(context);
-                  onOpenSettings!();
-                },
-              ),
-            if (_canRemoveFromHistory(batch)) ...[
-              const Divider(height: 24),
-              _DetailAction(
-                icon: Icons.delete_outline,
-                label: 'Remove from history',
-                color: scheme.error,
-                onTap: onRemove,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Removing history does not delete the file.',
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-              ),
-            ],
-          ],
-        ),
+          ),
+        ],
       ),
+    );
+  }
+
+  Widget _fileActions(BuildContext context, PhoneTransferFile file) {
+    final usable =
+        (onOpenFile != null || onShareFile != null) &&
+        (canUseFileAction?.call(file) ?? true);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (batch.files.length > 1)
+          Padding(
+            padding: const EdgeInsets.only(top: 8, bottom: 4),
+            child: Text(
+              file.filename,
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+          ),
+        if (onOpenFile != null && usable)
+          _DetailAction(
+            icon: Icons.open_in_new,
+            label: 'Open',
+            onTap: () =>
+                unawaited(_runAction(context, 'Open', onOpenFile, file)),
+          ),
+        if (onShareFile != null && usable)
+          _DetailAction(
+            icon: Icons.share_outlined,
+            label: 'Share',
+            onTap: () =>
+                unawaited(_runAction(context, 'Share', onShareFile, file)),
+          ),
+        if (onSendAgain != null && canSendAgain?.call(file) == true)
+          _DetailAction(
+            icon: Icons.send_outlined,
+            label: 'Send again',
+            onTap: () =>
+                unawaited(_runAction(context, 'Send again', onSendAgain, file)),
+          ),
+      ],
     );
   }
 
@@ -658,10 +735,10 @@ class _FileTypeIcon extends StatelessWidget {
       child: SizedBox(
         width: 48,
         height: 48,
-        child: path == null && uri != null && imageSize <= _uriThumbnailLimit
+        child: path == null && uri != null && imageSize <= sourceThumbnailLimit
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(11),
-                child: _UriThumbnail(
+                child: SourceThumbnail(
                   key: ValueKey(uri),
                   uri: uri,
                   size: imageSize,
@@ -682,75 +759,6 @@ class _FileTypeIcon extends StatelessWidget {
                 ),
               ),
       ),
-    );
-  }
-}
-
-/// Larger pictures are not worth reading in full for a 48 px square.
-const _uriThumbnailLimit = 4 * 1024 * 1024;
-const _uriReadChunk = 1024 * 1024;
-
-/// A thumbnail for a file the phone sent from a content URI. The access to it
-/// may have been released, so any failure leaves the type icon.
-class _UriThumbnail extends StatefulWidget {
-  const _UriThumbnail({
-    super.key,
-    required this.uri,
-    required this.size,
-    required this.fallback,
-  });
-
-  final String uri;
-  final int size;
-  final Widget fallback;
-
-  @override
-  State<_UriThumbnail> createState() => _UriThumbnailState();
-}
-
-class _UriThumbnailState extends State<_UriThumbnail> {
-  Uint8List? _bytes;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_read());
-  }
-
-  Future<void> _read() async {
-    final files = VidyutFiles();
-    final builder = BytesBuilder(copy: false);
-    try {
-      while (builder.length < widget.size) {
-        final chunk = await files.readSourceAt(
-          widget.uri,
-          offset: builder.length,
-          length: _uriReadChunk,
-        );
-        if (chunk.isEmpty) break;
-        builder.add(chunk);
-      }
-    } on Object {
-      return;
-    }
-    if (mounted && builder.length > 0) {
-      setState(() => _bytes = builder.takeBytes());
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final bytes = _bytes;
-    if (bytes == null) return Center(child: widget.fallback);
-    return Image.memory(
-      bytes,
-      fit: BoxFit.cover,
-      width: 48,
-      height: 48,
-      cacheWidth: 144,
-      gaplessPlayback: true,
-      excludeFromSemantics: true,
-      errorBuilder: (_, _, _) => Center(child: widget.fallback),
     );
   }
 }

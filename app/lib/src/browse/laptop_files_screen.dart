@@ -28,6 +28,14 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
   List<String> _path = const [];
   List<BrowseRoot>? _roots;
   BrowseListing? _listing;
+
+  // A folder can hold thousands of entries, so what is worked out from the
+  // whole listing is kept until the listing or the search words change.
+  BrowseListing? _examined;
+  bool _mostlyPictures = false;
+  List<String> _lowerNames = const [];
+  String _shownFor = '';
+  List<BrowseEntry> _shown = const [];
   BrowseFailure? _failure;
   bool _loading = true;
   bool _pulling = false;
@@ -62,27 +70,51 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
 
   String get _query => _searchField.text.trim();
 
-  List<String> get _words => _query.toLowerCase().split(RegExp(r'\s+'));
+  static final _spaces = RegExp(r'\s+');
 
-  bool _matches(String name) {
-    if (_query.isEmpty) return true;
-    final lower = name.toLowerCase();
-    return _words.every(lower.contains);
+  /// The words a name must contain, lower case; none matches everything.
+  List<String> get _words {
+    final query = _query;
+    return query.isEmpty ? const [] : query.toLowerCase().split(_spaces);
+  }
+
+  void _examine(BrowseListing listing) {
+    if (identical(listing, _examined)) return;
+    var files = 0;
+    var pictures = 0;
+    for (final entry in listing.entries) {
+      if (entry.isFolder) continue;
+      files++;
+      final kind = fileKindOf(entry.name);
+      if (kind == FileKind.image || kind == FileKind.video) pictures++;
+    }
+    _examined = listing;
+    _mostlyPictures = files >= 4 && pictures * 2 >= files;
+    _lowerNames = const [];
+    _shownFor = '';
+    _shown = listing.entries;
   }
 
   bool _useGrid(BrowseListing listing) {
-    final choice = _gridChoice;
-    if (choice != null) return choice;
-    final files = listing.entries.where((entry) => !entry.isFolder).toList();
-    final pictures = files
-        .where(
-          (entry) => switch (fileKindOf(entry.name)) {
-            FileKind.image || FileKind.video => true,
-            _ => false,
-          },
-        )
-        .length;
-    return files.length >= 4 && pictures * 2 >= files.length;
+    _examine(listing);
+    return _gridChoice ?? _mostlyPictures;
+  }
+
+  /// The entries of [listing] that match what is being searched for.
+  List<BrowseEntry> _entriesShown(BrowseListing listing) {
+    _examine(listing);
+    final query = _query;
+    if (query == _shownFor) return _shown;
+    final entries = listing.entries;
+    if (_lowerNames.isEmpty) {
+      _lowerNames = [for (final entry in entries) entry.name.toLowerCase()];
+    }
+    final words = _words;
+    _shownFor = query;
+    return _shown = [
+      for (final (index, name) in _lowerNames.indexed)
+        if (words.every(name.contains)) entries[index],
+    ];
   }
 
   void _openSearch() => setState(() => _searching = true);
@@ -98,9 +130,13 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
   }
 
   void _onQueryChanged(String _) {
-    // Results belong to the words they were found for.
+    // Results belong to the words they were found for, whether they are here
+    // or still on their way.
     setState(() {
-      if (_query != _everywhereFor) _everywhere = null;
+      if (_query == _everywhereFor) return;
+      _everywhere = null;
+      _searchGeneration++;
+      _searchingAll = false;
     });
   }
 
@@ -111,15 +147,13 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
     setState(() {
       _searchingAll = true;
       _everywhere = null;
+      _everywhereFor = query;
     });
     final messenger = ScaffoldMessenger.of(context);
     try {
       final result = await widget.files.search(query);
       if (!mounted || generation != _searchGeneration) return;
-      setState(() {
-        _everywhere = result;
-        _everywhereFor = query;
-      });
+      setState(() => _everywhere = result);
     } on BrowseFailure catch (failure) {
       if (mounted && generation == _searchGeneration) {
         messenger.showSnackBar(SnackBar(content: Text(failure.message)));
@@ -372,10 +406,10 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
           if (_query.isNotEmpty)
             IconButton(
               tooltip: 'Clear search',
-              onPressed: () => setState(() {
+              onPressed: () {
                 _searchField.clear();
-                _everywhere = null;
-              }),
+                _onQueryChanged('');
+              },
               icon: const Icon(Icons.close),
             ),
         ],
@@ -485,7 +519,10 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
               'in the Vidyut desktop app, under Files.',
         );
       }
-      final shown = roots.where((root) => _matches(root.name)).toList();
+      final words = _words;
+      final shown = roots
+          .where((root) => words.every(root.name.toLowerCase().contains))
+          .toList();
       return CustomScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
@@ -522,9 +559,7 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
         body: "This folder is empty. Hidden files aren't shared.",
       );
     }
-    final entries = listing.entries
-        .where((entry) => _matches(entry.name))
-        .toList();
+    final entries = _entriesShown(listing);
     final localizations = MaterialLocalizations.of(context);
     final grid = _useGrid(listing);
     return CustomScrollView(
@@ -728,6 +763,7 @@ class _LaptopFilesScreenState extends State<LaptopFilesScreen> {
               color: scheme.surfaceContainerHighest,
               child: Icon(
                 Icons.folder_outlined,
+                semanticLabel: 'Folder',
                 color: scheme.primary,
                 size: 44,
               ),
@@ -900,6 +936,7 @@ class _GridTile extends StatelessWidget {
                         ),
                         child: Icon(
                           selected ? Icons.check_circle : Icons.circle_outlined,
+                          semanticLabel: selected ? 'Selected' : 'Not selected',
                           color: scheme.primary,
                         ),
                       ),

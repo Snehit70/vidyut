@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -176,6 +177,45 @@ void main() {
 
     expect(files.closed, isTrue);
   });
+
+  testWidgets('drops an everywhere search once its words are gone', (
+    tester,
+  ) async {
+    final files = _FakeLaptopFiles()..searchGate = Completer<void>();
+    await open(tester, files: files);
+    await tester.tap(find.byTooltip('Search'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'beach');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Search all shared folders'));
+    await tester.pump();
+
+    await tester.enterText(find.byType(TextField), 'invoice');
+    files.searchGate!.complete();
+    await tester.pumpAndSettle();
+
+    expect(find.text('beach.jpg'), findsNothing);
+    expect(find.textContaining('result for'), findsNothing);
+    expect(find.text('Search all shared folders'), findsOneWidget);
+  });
+
+  testWidgets('names folders and selection for a screen reader in the grid', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    await open(tester);
+    await tester.tap(find.text('Downloads'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Show as grid'));
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel(RegExp('Folder')), findsWidgets);
+
+    await tester.longPress(find.text('report.pdf'));
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel(RegExp(r'(^|\n)Selected')), findsWidgets);
+    expect(find.bySemanticsLabel(RegExp('Not selected')), findsWidgets);
+    semantics.dispose();
+  });
 }
 
 class _FakeLaptopFiles implements LaptopFiles {
@@ -185,6 +225,7 @@ class _FakeLaptopFiles implements LaptopFiles {
   bool closed = false;
   final thumbRequests = <(String, String, bool)>[];
   final searched = <String>[];
+  Completer<void>? searchGate;
 
   final _folders = <String, List<BrowseEntry>>{
     '': [
@@ -237,6 +278,7 @@ class _FakeLaptopFiles implements LaptopFiles {
     String? path,
   }) async {
     searched.add(query);
+    await searchGate?.future;
     return BrowseSearchResult(
       truncated: false,
       matches: [

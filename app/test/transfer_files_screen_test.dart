@@ -695,6 +695,146 @@ void main() {
       expect(find.text('Sending to your laptop'), findsNothing);
     });
 
+    testWidgets('progress rebuilds the live card, not the history', (
+      tester,
+    ) async {
+      final storage = MemoryTransferHistoryStorage();
+      await _seed(storage, [
+        for (var i = 0; i < 40; i++)
+          _batch(
+            filename: 'done $i.pdf',
+            status: PhoneTransferStatus.completed,
+            createdAtMs: i,
+          ),
+        _batch(
+          filename: 'live.pdf',
+          status: PhoneTransferStatus.active,
+          createdAtMs: 100,
+        ),
+      ]);
+      final sender = _ScriptedSender(storage);
+      var fileChecks = 0;
+      await tester.pumpWidget(
+        _screen(
+          storage,
+          sender: sender,
+          onOpenFile: (_) async {},
+          canUseFileAction: (_) {
+            fileChecks++;
+            return true;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(fileChecks, 0, reason: 'a row does not touch the disk to build');
+
+      sender.progressEvents.add(_progress('transfer-live.pdf', 0));
+      await tester.idle();
+      await tester.pump();
+      final rebuilt = <String>[];
+      debugOnRebuildDirtyWidget = (element, _) =>
+          rebuilt.add('${element.widget.runtimeType}');
+      try {
+        sender.progressEvents.add(_progress('transfer-live.pdf', 512));
+        await tester.idle();
+        await tester.pump();
+        // Persisted offsets move too, and no row shows them.
+        sender.snapshotEvents.add(
+          _batch(
+            filename: 'live.pdf',
+            status: PhoneTransferStatus.active,
+            createdAtMs: 100,
+          ),
+        );
+        await tester.idle();
+        await tester.pump();
+      } finally {
+        debugOnRebuildDirtyWidget = null;
+      }
+
+      expect(rebuilt, contains('_LiveTransferCard'));
+      expect(rebuilt, isNot(contains('TransferFilesScreen')));
+      expect(rebuilt, isNot(contains('_TransferRow')));
+      expect(
+        tester
+            .widget<LinearProgressIndicator>(
+              find.byType(LinearProgressIndicator),
+            )
+            .value,
+        closeTo(0.5, 0.01),
+      );
+    });
+
+    testWidgets('a slow load does not undo a newer state', (tester) async {
+      final storage = _SlowHistoryStorage();
+      await _seed(storage, [
+        _batch(
+          filename: 'report.pdf',
+          status: PhoneTransferStatus.active,
+          createdAtMs: 1,
+        ),
+      ]);
+      final sender = _ScriptedSender(storage);
+      storage.gate = Completer<void>();
+      await tester.pumpWidget(_screen(storage, sender: sender));
+      await tester.pump();
+
+      // The load has read the old state and has yet to hand it over.
+      sender.snapshotEvents.add(
+        _batch(
+          filename: 'report.pdf',
+          status: PhoneTransferStatus.failed,
+          createdAtMs: 1,
+          updatedAtMs: 2,
+        ),
+      );
+      await tester.pump();
+      storage.gate!.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Needs attention · 1'), findsOneWidget);
+      expect(find.text('Active · 1'), findsNothing);
+    });
+
+    testWidgets('details of a huge pull build as they scroll into view', (
+      tester,
+    ) async {
+      final storage = MemoryTransferHistoryStorage();
+      await _seed(storage, [
+        _batch(
+          filename: 'photo 0.csv',
+          additionalFilenames: [for (var i = 1; i < 1000; i++) 'photo $i.csv'],
+          status: PhoneTransferStatus.completed,
+          createdAtMs: 1,
+        ),
+      ]);
+      var fileChecks = 0;
+      await tester.pumpWidget(
+        _screen(
+          storage,
+          onOpenFile: (_) async {},
+          onShareFile: (_) async {},
+          canUseFileAction: (_) {
+            fileChecks++;
+            return true;
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Transfer actions'));
+      await tester.pumpAndSettle();
+      expect(find.text('Details'), findsNothing);
+      await tester.tapAt(Offset.zero);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('1000 files'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('1000 files'), findsWidgets);
+      expect(find.text('Open'), findsWidgets);
+      expect(fileChecks, lessThan(100));
+    });
+
     testWidgets('supports multi-select history cleanup mode', (tester) async {
       final history = MemoryTransferHistoryStorage();
       await _seed(history, [
@@ -759,6 +899,7 @@ Widget _screen(
   Future<void> Function(PhoneTransferFile file)? onShareFile,
   Future<void> Function(PhoneTransferFile file)? onSendAgain,
   VoidCallback? onBrowseLaptop,
+  bool Function(PhoneTransferFile file)? canUseFileAction,
 }) {
   return MaterialApp(
     theme: buildVidyutTheme(),
@@ -775,6 +916,7 @@ Widget _screen(
       onShareFile: onShareFile,
       onSendAgain: onSendAgain,
       onBrowseLaptop: onBrowseLaptop,
+      canUseFileAction: canUseFileAction,
     ),
   );
 }
@@ -793,6 +935,7 @@ PhoneTransferBatch _batch({
   required String filename,
   required PhoneTransferStatus status,
   required int createdAtMs,
+  int? updatedAtMs,
   PhoneTransferDirection direction = PhoneTransferDirection.sent,
   String? sourcePath,
   List<String> additionalFilenames = const [],
@@ -804,7 +947,7 @@ PhoneTransferBatch _batch({
     batchId: 'batch-$filename',
     direction: direction,
     createdAtMs: createdAtMs,
-    updatedAtMs: createdAtMs,
+    updatedAtMs: updatedAtMs ?? createdAtMs,
     status: status,
     files: filenames
         .map(
@@ -926,4 +1069,47 @@ class _ProgressControlledSender extends PhoneTransferSender {
 
   @override
   Stream<PhoneTransferBatch> get batchesCreated => _batchController.stream;
+}
+
+PhoneTransferProgress _progress(String transferId, int bytes) =>
+    PhoneTransferProgress(
+      stage: PhoneTransferProgressStage.transferring,
+      fileCount: 1,
+      totalBytes: 1024,
+      transferredBytes: bytes,
+      currentFileIndex: 0,
+      currentFilename: 'live.pdf',
+      transferId: transferId,
+      bytesPerSecond: 100,
+    );
+
+/// A sender whose streams say what the test tells them to.
+class _ScriptedSender extends PhoneTransferSender {
+  _ScriptedSender(MemoryTransferHistoryStorage storage)
+    : super(
+        pairingRepository: PairingRepository(MemoryPairingStorage()),
+        connectionFactory: (_) => throw UnimplementedError(),
+        history: TransferHistoryRepository(storage),
+      );
+
+  final progressEvents = StreamController<PhoneTransferProgress>.broadcast();
+  final snapshotEvents = StreamController<PhoneTransferBatch>.broadcast();
+
+  @override
+  Stream<PhoneTransferProgress> get progress => progressEvents.stream;
+
+  @override
+  Stream<PhoneTransferBatch> get snapshots => snapshotEvents.stream;
+}
+
+/// Reads at once and answers when [gate] opens.
+class _SlowHistoryStorage extends MemoryTransferHistoryStorage {
+  Completer<void>? gate;
+
+  @override
+  Future<Map<String, String>> readAll() async {
+    final values = await super.readAll();
+    await gate?.future;
+    return values;
+  }
 }

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../design/square_thumbnail.dart';
 import '../shared/format.dart';
 import 'last_activity.dart';
 
@@ -31,10 +32,14 @@ class RecentActivityScreen extends StatefulWidget {
 class _RecentActivityScreenState extends State<RecentActivityScreen>
     with WidgetsBindingObserver {
   late List<LastActivity> _activities = widget.activities;
+
+  /// The rows of the list, headings included, worked out when the timeline or
+  /// the day changes.
+  late List<_Entry> _entries = _entriesFor(_activities);
   var _activityRevision = 0;
   var _reloadGeneration = 0;
   StreamSubscription<List<LastActivity>>? _activitySubscription;
-  Timer? _relativeTimeTimer;
+  Timer? _midnight;
 
   @override
   void initState() {
@@ -43,10 +48,24 @@ class _RecentActivityScreenState extends State<RecentActivityScreen>
     _activitySubscription = widget.activityChanges?.listen((activities) {
       _activityRevision++;
       _reloadGeneration++;
-      if (mounted) setState(() => _activities = activities);
+      if (mounted) _show(activities);
     });
-    _relativeTimeTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted) setState(() {});
+    _awaitMidnight();
+  }
+
+  void _show(List<LastActivity> activities) => setState(() {
+    _activities = activities;
+    _entries = _entriesFor(activities);
+  });
+
+  /// Rows carry clock times, so only a new day changes what they say.
+  void _awaitMidnight() {
+    final now = DateTime.now();
+    final midnight = DateTime(now.year, now.month, now.day + 1);
+    _midnight?.cancel();
+    _midnight = Timer(midnight.difference(now), () {
+      _show(_activities);
+      _awaitMidnight();
     });
   }
 
@@ -56,13 +75,17 @@ class _RecentActivityScreenState extends State<RecentActivityScreen>
     if (!identical(oldWidget.activities, widget.activities)) {
       _activityRevision++;
       _reloadGeneration++;
-      setState(() => _activities = widget.activities);
+      _show(widget.activities);
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_reloadActivities());
+    if (state != AppLifecycleState.resumed) return;
+    // A timer does not count the hours the phone slept.
+    _show(_activities);
+    _awaitMidnight();
+    unawaited(_reloadActivities());
   }
 
   Future<void> _reloadActivities() async {
@@ -76,29 +99,22 @@ class _RecentActivityScreenState extends State<RecentActivityScreen>
         revision != _activityRevision) {
       return;
     }
-    setState(() => _activities = activities);
+    _show(activities);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _activitySubscription?.cancel();
-    _relativeTimeTimer?.cancel();
+    _midnight?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final visibleActivities = _activities
-        .where((activity) => !_isTransfer(activity))
-        .toList(growable: false);
-    final todayCount = visibleActivities.where((activity) {
-      return DateUtils.isSameDay(activity.timestamp, DateTime.now());
-    }).length;
-
     return Scaffold(
       appBar: AppBar(title: const Text('Recent activity')),
-      body: visibleActivities.isEmpty
+      body: _entries.isEmpty
           ? Center(
               child: Padding(
                 padding: const EdgeInsets.all(32),
@@ -122,37 +138,35 @@ class _RecentActivityScreenState extends State<RecentActivityScreen>
                 ),
               ),
             )
-          : ListView(
+          : ListView.builder(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-              children: [
-                Padding(
+              itemCount: _entries.length,
+              itemBuilder: (context, index) => switch (_entries[index]) {
+                _TodayCount(:final count) => Padding(
                   padding: const EdgeInsets.fromLTRB(0, 8, 0, 28),
                   child: Text(
-                    '$todayCount shared today',
+                    '$count shared today',
                     style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                       color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
                   ),
                 ),
-                for (final group in _groupByDay(visibleActivities)) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      group.label,
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
+                _DayHeading(:final label) => Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    label,
+                    style: Theme.of(context).textTheme.titleSmall,
                   ),
-                  for (final activity in group.activities)
-                    _ActivityListItem(
-                      activity: activity,
-                      deviceName: widget.deviceName,
-                      onCopy: widget.onCopy,
-                      onRetry: widget.onRetry,
-                      onPreview: () => _showPreview(context, activity),
-                    ),
-                  const SizedBox(height: 28),
-                ],
-              ],
+                ),
+                _ActivityEntry(:final activity) => _ActivityListItem(
+                  activity: activity,
+                  deviceName: widget.deviceName,
+                  onCopy: widget.onCopy,
+                  onRetry: widget.onRetry,
+                  onPreview: () => _showPreview(context, activity),
+                ),
+                _DayGap() => const SizedBox(height: 28),
+              },
             ),
     );
   }
@@ -390,8 +404,11 @@ class _PreviewThumbnail extends StatelessWidget {
           ),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(11),
-            child: Image.file(
-              File(path),
+            child: Image(
+              image: SquareThumbnail(
+                FileImage(File(path)),
+                side: (72 * MediaQuery.devicePixelRatioOf(context)).ceil(),
+              ),
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) => const _MediaPlaceholder(),
             ),
@@ -483,26 +500,54 @@ class _ViewerPlaceholder extends StatelessWidget {
   }
 }
 
-class _ActivityGroup {
-  const _ActivityGroup(this.label, this.activities);
-
-  final String label;
-  final List<LastActivity> activities;
+sealed class _Entry {
+  const _Entry();
 }
 
-List<_ActivityGroup> _groupByDay(List<LastActivity> activities) {
-  final groups = <String, List<LastActivity>>{};
+class _TodayCount extends _Entry {
+  const _TodayCount(this.count);
+
+  final int count;
+}
+
+class _DayHeading extends _Entry {
+  const _DayHeading(this.label);
+
+  final String label;
+}
+
+class _ActivityEntry extends _Entry {
+  const _ActivityEntry(this.activity);
+
+  final LastActivity activity;
+}
+
+class _DayGap extends _Entry {
+  const _DayGap();
+}
+
+/// Empty when there is nothing to show.
+List<_Entry> _entriesFor(List<LastActivity> activities) {
+  final now = DateTime.now();
+  final days = <String, List<LastActivity>>{};
   for (final activity in activities) {
-    final label = _dayLabel(activity.timestamp);
-    groups.putIfAbsent(label, () => []).add(activity);
+    if (_isTransfer(activity)) continue;
+    days
+        .putIfAbsent(_dayLabel(activity.timestamp, now), () => [])
+        .add(activity);
   }
+  if (days.isEmpty) return const [];
   return [
-    for (final entry in groups.entries) _ActivityGroup(entry.key, entry.value),
+    _TodayCount(days['Today']?.length ?? 0),
+    for (final MapEntry(key: label, value: dayActivities) in days.entries) ...[
+      _DayHeading(label),
+      for (final activity in dayActivities) _ActivityEntry(activity),
+      const _DayGap(),
+    ],
   ];
 }
 
-String _dayLabel(DateTime timestamp) {
-  final now = DateTime.now();
+String _dayLabel(DateTime timestamp, DateTime now) {
   if (DateUtils.isSameDay(timestamp, now)) return 'Today';
   if (DateUtils.isSameDay(timestamp, now.subtract(const Duration(days: 1)))) {
     return 'Yesterday';

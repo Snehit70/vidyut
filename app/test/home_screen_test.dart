@@ -113,6 +113,31 @@ void main() {
     semanticsHandle.dispose();
   });
 
+  testWidgets('a screen reader can open connection details from the status', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    var opened = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildVidyutTheme(),
+        home: HomeScreen(
+          connectionStatus: ConnectionStatus.offline,
+          onOpenFiles: () {},
+          onOpenSettings: () {},
+          onOpenRecentActivity: () {},
+          onOpenConnectionDetails: () => opened = true,
+          onSendClipboard: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    tester.semantics.tap(find.semantics.byLabel(RegExp('^Offline')));
+    expect(opened, isTrue);
+    semantics.dispose();
+  });
+
   testWidgets('uses a navigation rail on expanded widths', (tester) async {
     tester.view.physicalSize = const Size(900, 800);
     tester.view.devicePixelRatio = 1;
@@ -315,16 +340,18 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            batteryPercent: 88,
-            batteryState: 'charging',
-            cpuTemperatureCelsius: 65.4,
-            memoryUsedBytes: 4 * 1073741824,
-            memoryTotalBytes: 16 * 1073741824,
-            storageUsedBytes: 250 * 1073741824,
-            storageTotalBytes: 500 * 1073741824,
-            cpuUsagePercent: 32.5,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              batteryPercent: 88,
+              batteryState: 'charging',
+              cpuTemperatureCelsius: 65.4,
+              memoryUsedBytes: 4 * 1073741824,
+              memoryTotalBytes: 16 * 1073741824,
+              storageUsedBytes: 250 * 1073741824,
+              storageTotalBytes: 500 * 1073741824,
+              cpuUsagePercent: 32.5,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},
@@ -368,11 +395,13 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch - 15000,
-            batteryPercent: 88,
-            batteryState: 'charging',
-            cpuTemperatureCelsius: 65.4,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch - 15000,
+              batteryPercent: 88,
+              batteryState: 'charging',
+              cpuTemperatureCelsius: 65.4,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},
@@ -408,16 +437,18 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            batteryPercent: 88,
-            batteryState: 'charging',
-            cpuTemperatureCelsius: 65.4,
-            memoryUsedBytes: 4 * 1073741824,
-            memoryTotalBytes: 16 * 1073741824,
-            storageUsedBytes: 250 * 1073741824,
-            storageTotalBytes: 500 * 1073741824,
-            cpuUsagePercent: 32.5,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              batteryPercent: 88,
+              batteryState: 'charging',
+              cpuTemperatureCelsius: 65.4,
+              memoryUsedBytes: 4 * 1073741824,
+              memoryTotalBytes: 16 * 1073741824,
+              storageUsedBytes: 250 * 1073741824,
+              storageTotalBytes: 500 * 1073741824,
+              cpuUsagePercent: 32.5,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},
@@ -449,16 +480,18 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            batteryPercent: 88,
-            batteryState: 'charging',
-            cpuTemperatureCelsius: 65.4,
-            memoryUsedBytes: 4 * 1073741824,
-            memoryTotalBytes: 16 * 1073741824,
-            storageUsedBytes: 250 * 1073741824,
-            storageTotalBytes: 500 * 1073741824,
-            cpuUsagePercent: 32.5,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              batteryPercent: 88,
+              batteryState: 'charging',
+              cpuTemperatureCelsius: 65.4,
+              memoryUsedBytes: 4 * 1073741824,
+              memoryTotalBytes: 16 * 1073741824,
+              storageUsedBytes: 250 * 1073741824,
+              storageTotalBytes: 500 * 1073741824,
+              cpuUsagePercent: 32.5,
+            ),
           ),
           lastActivity: LastActivity(
             direction: ActivityDirection.received,
@@ -501,16 +534,18 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            batteryPercent: 88,
-            batteryState: 'charging',
-            cpuTemperatureCelsius: 65.4,
-            memoryUsedBytes: 4 * 1073741824,
-            memoryTotalBytes: 16 * 1073741824,
-            storageUsedBytes: 250 * 1073741824,
-            storageTotalBytes: 500 * 1073741824,
-            cpuUsagePercent: 32.5,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              batteryPercent: 88,
+              batteryState: 'charging',
+              cpuTemperatureCelsius: 65.4,
+              memoryUsedBytes: 4 * 1073741824,
+              memoryTotalBytes: 16 * 1073741824,
+              storageUsedBytes: 250 * 1073741824,
+              storageTotalBytes: 500 * 1073741824,
+              cpuUsagePercent: 32.5,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},
@@ -559,10 +594,12 @@ void main() {
           theme: buildVidyutTheme(),
           home: HomeScreen(
             connectionStatus: ConnectionStatus.offline,
-            laptopTelemetry: LaptopTelemetry(
-              ts: DateTime.now().millisecondsSinceEpoch,
-              cpuTemperatureCelsius: 90,
-              cpuUsagePercent: 95,
+            laptopTelemetry: ValueNotifier(
+              LaptopTelemetry(
+                ts: DateTime.now().millisecondsSinceEpoch,
+                cpuTemperatureCelsius: 90,
+                cpuUsagePercent: 95,
+              ),
             ),
             onOpenFiles: () {},
             onOpenSettings: () {},
@@ -601,10 +638,12 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            cpuTemperatureCelsius: 84.2,
-            cpuUsagePercent: 91,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              cpuTemperatureCelsius: 84.2,
+              cpuUsagePercent: 91,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},
@@ -639,10 +678,12 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            cpuTemperatureCelsius: 64,
-            cpuUsagePercent: 88,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              cpuTemperatureCelsius: 64,
+              cpuUsagePercent: 88,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},
@@ -674,10 +715,12 @@ void main() {
             relayName: 'Desk laptop',
             clipboardStatus: 'ok',
           ),
-          laptopTelemetry: LaptopTelemetry(
-            ts: DateTime.now().millisecondsSinceEpoch,
-            cpuTemperatureCelsius: 73.1,
-            cpuUsagePercent: 40,
+          laptopTelemetry: ValueNotifier(
+            LaptopTelemetry(
+              ts: DateTime.now().millisecondsSinceEpoch,
+              cpuTemperatureCelsius: 73.1,
+              cpuUsagePercent: 40,
+            ),
           ),
           onOpenFiles: () {},
           onOpenSettings: () {},

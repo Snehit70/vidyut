@@ -49,6 +49,20 @@ class LastActivity {
   final String? excerpt;
   final String? previewPath;
 
+  /// Longest [excerpt] that is stored. The timeline shows two lines of it, but
+  /// a copy can be megabytes, and every stored event is read on each load.
+  static const maxExcerptLength = 500;
+
+  static String _shortExcerpt(String text) {
+    if (text.length <= maxExcerptLength) return text;
+    // Do not end on the first half of a surrogate pair.
+    final last = text.codeUnitAt(maxExcerptLength - 1);
+    final end = last >= 0xD800 && last <= 0xDBFF
+        ? maxExcerptLength - 1
+        : maxExcerptLength;
+    return text.substring(0, end);
+  }
+
   /// One line for the dashboard row, e.g. "text (14 chars) to laptop · 2m ago".
   String describe({DateTime? now}) {
     final preposition = direction == ActivityDirection.sent ? 'to' : 'from';
@@ -66,7 +80,7 @@ class LastActivity {
     if (retryable) 'retryable': true,
     if (title != null) 'title': title,
     if (detail != null) 'detail': detail,
-    if (excerpt != null) 'excerpt': excerpt,
+    if (excerpt != null) 'excerpt': _shortExcerpt(excerpt!),
     if (previewPath != null) 'previewPath': previewPath,
   };
 
@@ -98,7 +112,9 @@ class LastActivity {
       retryable: json['retryable'] == true,
       title: json['title'] is String ? json['title'] as String : null,
       detail: json['detail'] is String ? json['detail'] as String : null,
-      excerpt: json['excerpt'] is String ? json['excerpt'] as String : null,
+      excerpt: json['excerpt'] is String
+          ? _shortExcerpt(json['excerpt'] as String)
+          : null,
       previewPath: json['previewPath'] is String
           ? json['previewPath'] as String
           : null,

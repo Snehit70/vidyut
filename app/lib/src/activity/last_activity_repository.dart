@@ -89,6 +89,10 @@ class LastActivityRepository {
   final _changes = StreamController<List<LastActivity>>.broadcast();
   Future<void> _writeTail = Future<void>.value();
 
+  /// Keys the old store turned out not to have. Nothing writes there any more,
+  /// so one look per run is enough.
+  final _absentLegacyKeys = <String>{};
+
   /// Emits the current timeline after a write in this isolate. Consumers that
   /// were backgrounded should still call [loadAll] on resume because the
   /// foreground service may have written through another isolate.
@@ -101,6 +105,10 @@ class LastActivityRepository {
   Future<List<LastActivity>> loadAll() async {
     final values = await _storage.readAll();
     await _migrateLegacyValues(values);
+    return _timelineOf(values);
+  }
+
+  List<LastActivity> _timelineOf(Map<String, String> values) {
     final activities = <LastActivity>[];
     for (final entry in values.entries.where(
       (entry) => entry.key.startsWith(_eventPrefix),
@@ -138,9 +146,12 @@ class LastActivityRepository {
 
   Future<void> _migrateLegacyValues(Map<String, String> values) async {
     for (final key in [_historyKey, _key]) {
-      if (values.containsKey(key)) continue;
+      if (values.containsKey(key) || _absentLegacyKeys.contains(key)) continue;
       final legacy = await _storage.readLegacy(key);
-      if (legacy == null) continue;
+      if (legacy == null) {
+        _absentLegacyKeys.add(key);
+        continue;
+      }
       values[key] = legacy;
       await _storage.write(key, legacy);
     }
@@ -152,8 +163,9 @@ class LastActivityRepository {
           '${DateTime.now().microsecondsSinceEpoch}-${identityHashCode(Object())}';
       await _storage.write('$_eventPrefix$eventId', activity.encode());
       await _storage.write(_key, activity.encode());
-      await _pruneEvents();
-      if (!_changes.isClosed) _changes.add(await loadAll());
+      final values = await _pruneEvents();
+      await _migrateLegacyValues(values);
+      if (!_changes.isClosed) _changes.add(_timelineOf(values));
     });
     _writeTail = next.catchError((_) {});
     return next;
@@ -166,7 +178,9 @@ class LastActivityRepository {
         : 'payload:${activity.payloadId}';
   }
 
-  Future<void> _pruneEvents() async {
+  /// Deletes events past the retained timeline and returns what is left, so
+  /// the caller need not read (and decrypt) the store a second time.
+  Future<Map<String, String>> _pruneEvents() async {
     final values = await _storage.readAll();
     final events =
         values.entries
@@ -188,11 +202,12 @@ class LastActivityRepository {
       }
     }
 
-    for (final entry in values.entries) {
-      if (entry.key.startsWith(_eventPrefix) &&
-          !retainedKeys.contains(entry.key)) {
-        await _storage.delete(entry.key);
+    for (final key in values.keys.toList()) {
+      if (key.startsWith(_eventPrefix) && !retainedKeys.contains(key)) {
+        await _storage.delete(key);
+        values.remove(key);
       }
     }
+    return values;
   }
 }

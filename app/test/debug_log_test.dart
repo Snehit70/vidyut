@@ -105,4 +105,71 @@ void main() {
     expect(restored.entries, hasLength(1));
     expect(restored.entries.single.message, 'Status: connected');
   });
+
+  test('puts events logged while loading after the stored ones', () async {
+    SharedPreferences.setMockInitialValues({
+      'vidyut.debug.log.v1': [
+        for (final message in ['old 1', 'old 2'])
+          jsonEncode({
+            'timestamp': '2026-07-28T00:00:00.000Z',
+            'category': 'connection',
+            'message': message,
+          }),
+      ],
+    });
+
+    final log = DebugLog();
+    final loading = log.load();
+    log.add('connection', 'new');
+    await loading;
+
+    expect(log.entries.map((entry) => entry.message), [
+      'old 1',
+      'old 2',
+      'new',
+    ]);
+  });
+
+  test('a burst of events ends with all of them stored', () async {
+    final log = DebugLog(capacity: 50);
+    for (var i = 0; i < 80; i++) {
+      log.add('test', 'event $i');
+    }
+    await pumpEventQueue();
+
+    final restored = DebugLog(capacity: 50);
+    await restored.load();
+    expect(
+      restored.entries.map((entry) => entry.message),
+      log.entries.map((entry) => entry.message),
+    );
+    expect(restored.entries, hasLength(50));
+  });
+
+  testWidgets('category filters take taps across the 48 dp strip', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final log = DebugLog()
+      ..add('connection', 'Status: connected')
+      ..add('receive', 'text from laptop');
+    await tester.pumpWidget(MaterialApp(home: DebugLogScreen(log: log)));
+
+    final strip = tester.getRect(find.byType(ListView).first);
+    final pill = tester.getRect(find.text('receive').first);
+    await tester.tapAt(Offset(pill.center.dx, strip.top + 2));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Status: connected'), findsNothing);
+    expect(
+      tester.getSemantics(find.text('receive').first),
+      isSemantics(
+        label: 'receive',
+        isButton: true,
+        isSelected: true,
+        hasTapAction: true,
+      ),
+    );
+    semantics.dispose();
+  });
 }

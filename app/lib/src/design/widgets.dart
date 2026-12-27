@@ -72,32 +72,35 @@ class _PulsingDotState extends State<PulsingDot>
     return SizedBox(
       width: halo,
       height: halo,
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          final t = Curves.easeOut.transform(_controller.value);
-          return Stack(
-            alignment: Alignment.center,
-            children: [
-              Container(
-                width: widget.size + (halo - widget.size) * t,
-                height: widget.size + (halo - widget.size) * t,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: effectiveColor.withValues(alpha: (1 - t) * 0.3),
+      // Repaints every frame, so it keeps the list around it out of that.
+      child: RepaintBoundary(
+        child: AnimatedBuilder(
+          animation: _controller,
+          builder: (context, _) {
+            final t = Curves.easeOut.transform(_controller.value);
+            return Stack(
+              alignment: Alignment.center,
+              children: [
+                Container(
+                  width: widget.size + (halo - widget.size) * t,
+                  height: widget.size + (halo - widget.size) * t,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: effectiveColor.withValues(alpha: (1 - t) * 0.3),
+                  ),
                 ),
-              ),
-              Container(
-                width: widget.size,
-                height: widget.size,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: effectiveColor,
+                Container(
+                  width: widget.size,
+                  height: widget.size,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: effectiveColor,
+                  ),
                 ),
-              ),
-            ],
-          );
-        },
+              ],
+            );
+          },
+        ),
       ),
     );
   }
