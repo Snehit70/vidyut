@@ -128,6 +128,15 @@ void main() {
       'old 2',
       'new',
     ]);
+
+    await pumpEventQueue();
+    final restored = DebugLog();
+    await restored.load();
+    expect(restored.entries.map((entry) => entry.message), [
+      'old 1',
+      'old 2',
+      'new',
+    ]);
   });
 
   test('a burst of events ends with all of them stored', () async {

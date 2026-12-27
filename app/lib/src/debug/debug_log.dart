@@ -40,6 +40,7 @@ class DebugLog extends ChangeNotifier {
   bool _writing = false;
   bool _writeAgain = false;
   bool _loaded = false;
+  bool _loading = false;
   static const _storageKey = 'vidyut.debug.log.v1';
 
   /// Entries oldest-first.
@@ -48,6 +49,16 @@ class DebugLog extends ChangeNotifier {
   Future<void> load() async {
     if (_loaded) return;
     _loaded = true;
+    _loading = true;
+    try {
+      await _readStored();
+    } finally {
+      _loading = false;
+      if (_writeAgain) _persist();
+    }
+  }
+
+  Future<void> _readStored() async {
     final preferences = await SharedPreferences.getInstance();
     final rows = preferences.getStringList(_storageKey) ?? const [];
     final stored = <DebugLogEntry>[];
@@ -132,9 +143,10 @@ class DebugLog extends ChangeNotifier {
   });
 
   /// Saves the log. A burst of events shares writes: whatever arrives while
-  /// one is under way goes out together in the next.
+  /// one is under way goes out together in the next. Nothing is written while
+  /// the stored log is being read, because that would replace it.
   void _persist() {
-    if (_writing) {
+    if (_writing || _loading) {
       _writeAgain = true;
       return;
     }
