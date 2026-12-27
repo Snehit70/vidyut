@@ -83,6 +83,7 @@ class ScreenshotPushController {
     this.deviceId = 'phone',
     this.readAttempts = 3,
     this.readRetryDelay = const Duration(milliseconds: 300),
+    this.unfinishedReads = 15,
     this.stepTimeout = const Duration(seconds: 20),
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
@@ -99,6 +100,11 @@ class ScreenshotPushController {
   /// `not-found`/`io-error` this many times, [readRetryDelay] apart.
   final int readAttempts;
   final Duration readRetryDelay;
+
+  /// How many reads may find the file still growing before it is skipped.
+  /// Growth shows the picture is being written, so these do not use up
+  /// [readAttempts].
+  final int unfinishedReads;
 
   /// Bounds each platform call. A process freeze can drop a channel reply, and
   /// one lost reply would otherwise leave every later screenshot waiting (#35).
@@ -221,6 +227,8 @@ class ScreenshotPushController {
     final readStart = _nowMs();
     Uint8List bytes;
     var attempts = 0;
+    var failures = 0;
+    var growingReads = 0;
     int? unfinishedBytes;
     while (true) {
       attempts += 1;
@@ -232,12 +240,23 @@ class ScreenshotPushController {
         // stopped growing is taken as it is.
         final growing =
             !ImageProbe.isComplete(bytes) && bytes.length != unfinishedBytes;
-        if (!growing || attempts >= readAttempts) break;
+        if (!growing) break;
+        growingReads += 1;
+        if (growingReads >= unfinishedReads) {
+          _log(
+            'Screenshot ${event.id} was still being written after '
+            '$attempts reads.',
+            isError: true,
+          );
+          _skip(event.id, 'read_failed');
+          return;
+        }
         unfinishedBytes = bytes.length;
         await Future<void>.delayed(readRetryDelay);
       } on PlatformException catch (error) {
+        failures += 1;
         if ((error.code == 'not-found' || error.code == 'io-error') &&
-            attempts < readAttempts) {
+            failures < readAttempts) {
           await Future<void>.delayed(readRetryDelay);
           continue;
         }
