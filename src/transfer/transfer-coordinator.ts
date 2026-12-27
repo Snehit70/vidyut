@@ -47,7 +47,7 @@ export class TransferCoordinator {
   }
 
   async handleDeviceConnected(
-    _deviceId: string,
+    deviceId: string,
     publishControl = this.options.publishControl,
   ): Promise<void> {
     const activeOffer = this.options.queue
@@ -55,7 +55,10 @@ export class TransferCoordinator {
       .batches.find(
         (batch) =>
           batch.direction === "laptop_to_phone" &&
-          batch.sourceDeviceId === undefined &&
+          // A download this phone had accepted is still active when the relay
+          // restarted under it. Nothing else would ever continue it.
+          (batch.sourceDeviceId === undefined ||
+            batch.sourceDeviceId === deviceId) &&
           batch.files.some((file) => file.status === "active"),
       );
     if (activeOffer) {

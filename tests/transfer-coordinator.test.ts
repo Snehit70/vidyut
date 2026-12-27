@@ -147,6 +147,44 @@ describe("transfer coordinator", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  test("offers an accepted download again to the same phone after a restart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-restart-"));
+    const path = join(dir, "report.pdf");
+    await writeFile(path, new Uint8Array([1, 2]));
+    const queue = await memoryQueue();
+    const controls: TransferControlMessage[] = [];
+    const options = {
+      queue,
+      destinationDirectory: join(dir, "downloads"),
+      maxFileBytes: 1024,
+      publishControl: (message: TransferControlMessage) => controls.push(message),
+    };
+    const offer = await new TransferCoordinator(options).enqueueLaptopFiles([path]);
+    const accept = {
+      v: 1 as const,
+      kind: "transfer_accept" as const,
+      transferId: offer.transferId,
+      fileId: offer.files[0]!.fileId,
+      confirmedOffset: 0,
+    };
+    await new TransferCoordinator(options).handleControl(accept, "phone");
+
+    // The new relay never saw the phone disconnect, so the file is still active.
+    const restarted = new TransferCoordinator(options);
+    controls.length = 0;
+    await restarted.handleDeviceConnected("other-phone");
+    expect(controls).toEqual([]);
+    await restarted.handleDeviceConnected("phone");
+    expect(controls).toEqual([{ v: 1, kind: "transfer_offer", offer }]);
+
+    await restarted.handleControl({ ...accept, confirmedOffset: 1 }, "phone");
+    expect(queue.snapshot().batches[0]!.files[0]).toMatchObject({
+      status: "active",
+      confirmedOffset: 1,
+    });
+    await rm(dir, { recursive: true, force: true });
+  });
+
   test("accepts a phone offer after size and storage checks", async () => {
     const dir = await mkdtemp(join(tmpdir(), "vidyut-coordinator-receive-"));
     const queue = await memoryQueue();
