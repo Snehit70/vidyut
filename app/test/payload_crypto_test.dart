@@ -28,6 +28,26 @@ void main() {
     expect(decrypted, plaintext);
   });
 
+  test('round-trips a payload large enough to decode on a worker', () async {
+    final crypto = PayloadCrypto();
+    final plaintext = List<int>.generate(1024 * 1024, (i) => (i * 31) & 0xff);
+    final frame = await crypto.encrypt(
+      metadata: const PayloadMetadata(
+        type: PayloadType.image,
+        mime: 'image/png',
+        origin: 'phone',
+        ts: 1800000100003,
+      ),
+      plaintext: plaintext,
+      pairingSecret: 'pairing-secret',
+    );
+
+    expect(
+      await crypto.decrypt(frame: frame, pairingSecret: 'pairing-secret'),
+      plaintext,
+    );
+  });
+
   test('rejects the wrong pairing secret', () async {
     final crypto = PayloadCrypto();
     final frame = await crypto.encrypt(
