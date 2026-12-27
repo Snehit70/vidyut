@@ -6,6 +6,7 @@ import {
   type ProcessRunner,
   type RunOptions,
 } from "../src/relay/clipboard";
+import { jpegHeaders, ppm, readPng } from "./jpeg-fixtures";
 
 class FakeRunner implements ProcessRunner {
   calls: Array<{ command: string; args: string[]; input?: Uint8Array; options?: RunOptions }> = [];
@@ -83,6 +84,31 @@ describe("Wayland clipboard adapter", () => {
         options: { detachOutput: true },
       },
     ]);
+  });
+
+  test("converts an ordinary JPEG with djpeg", async () => {
+    const runner = new FakeRunner();
+    runner.outputs.set("djpeg -rgb -pnm", ppm(1, 1, [10, 20, 30]));
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    await clipboard.write({ type: "image", mime: "image/jpeg", data: jpegHeaders() });
+
+    expect(runner.calls.map((call) => call.command)).toEqual(["djpeg", "wl-copy"]);
+    expect(runner.calls[1]!.args).toEqual(["--type", "image/png"]);
+    expect(readPng(runner.calls[1]!.input!).pixels).toEqual([10, 20, 30]);
+  });
+
+  test("uses ImageMagick when djpeg cannot convert the image", async () => {
+    const runner = new FakeRunner();
+    const png = new Uint8Array([137, 80, 78, 71]);
+    runner.exitCodes.set("djpeg -rgb -pnm", 2);
+    runner.outputs.set("magick - -quality 11 png:-", png);
+    const clipboard = createWaylandClipboardAdapter(runner);
+
+    await clipboard.write({ type: "image", mime: "image/jpeg", data: jpegHeaders() });
+
+    expect(runner.calls.map((call) => call.command)).toEqual(["djpeg", "magick", "wl-copy"]);
+    expect(runner.calls[2]!.input).toEqual(png);
   });
 
   test("a conversion in progress neither delays reads nor overwrites what replaced it", async () => {

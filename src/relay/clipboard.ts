@@ -1,5 +1,6 @@
 import { spawn } from "bun";
 import type { PayloadType } from "../shared/wire";
+import { djpegArgs, pngFromPpm, readSimpleJpeg } from "./jpeg-to-png";
 
 export interface ClipboardPayload {
   type: PayloadType;
@@ -191,8 +192,9 @@ async function writeClipboard(
 /**
  * Most Linux apps only paste `image/png`; phone screenshots arrive as
  * `image/jpeg` (MIUI) or a non-concrete `image/*` (share sheet), which apps
- * silently refuse. Re-encode through ImageMagick — it sniffs the real format
- * from the bytes — and offer PNG instead. Any failure (magick not installed,
+ * silently refuse. Offer PNG instead: an ordinary JPEG through `djpeg`, which
+ * takes about half as long, and anything else through ImageMagick, which
+ * sniffs the real format from the bytes. Any failure (magick not installed,
  * corrupt data) falls back to writing the original bytes untouched.
  *
  * `-quality 11` is zlib level 1 with the Sub filter. The PNG only ever lives in
@@ -207,6 +209,8 @@ async function normalizeImageToPng(
   if (payload.type !== "image" || payload.mime === "image/png") {
     return { mime: payload.mime, data: payload.data };
   }
+  const quick = await quickPngFromJpeg(runner, payload.data);
+  if (quick) return { mime: "image/png", data: quick };
   try {
     const converted = await runner.run("magick", ["-", "-quality", "11", "png:-"], payload.data, {
       timeoutMs: imageConversionTimeoutMs,
@@ -218,6 +222,21 @@ async function normalizeImageToPng(
     // magick missing or unspawnable — degrade to the raw write below.
   }
   return { mime: payload.mime, data: payload.data };
+}
+
+/** Undefined when the image is not a plain JPEG or `djpeg` is missing or unhappy with it. */
+async function quickPngFromJpeg(
+  runner: ProcessRunner,
+  data: Uint8Array,
+): Promise<Uint8Array | undefined> {
+  const info = readSimpleJpeg(data);
+  if (!info) return undefined;
+  try {
+    const decoded = await runner.run("djpeg", djpegArgs, data, { timeoutMs: imageConversionTimeoutMs });
+    return decoded.exitCode === 0 ? await pngFromPpm(decoded.stdout, info) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export class BunProcessRunner implements ProcessRunner {

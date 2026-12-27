@@ -105,6 +105,8 @@ overrides:
       - python3
     recommends:
       - python3-nautilus
+      # Converts phone screenshots faster than ImageMagick (`djpeg`).
+      - libjpeg-turbo-progs
       # Thumbnails in the phone's laptop browser (ADR 0027).
       - ffmpegthumbnailer
       - poppler-utils
@@ -122,6 +124,8 @@ overrides:
       - python3
     recommends:
       - nautilus-python
+      # Converts phone screenshots faster than ImageMagick (`djpeg`).
+      - libjpeg-turbo-utils
       # Thumbnails in the phone's laptop browser (ADR 0027).
       - ffmpegthumbnailer
       - poppler-utils

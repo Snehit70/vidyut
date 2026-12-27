@@ -184,8 +184,8 @@ those paste.
 ImageMagick (`magick - png:-`) before the clipboard write and offers
 `image/png`; `magick` sniffing the real format from the bytes also repairs the
 `image/*` case. Missing/failing `magick` falls back to writing the raw bytes
-(the old behavior). Conversion adds ~1s for a full phone screenshot — budget
-this against the 2s screen-on bar. Requires `ImageMagick` installed on the
+(the old behavior). An ordinary JPEG goes through `djpeg` instead when it is installed, which takes
+0.1–0.15s for a full phone screenshot against about 0.25s for ImageMagick. Requires `ImageMagick` installed on the
 laptop.
 
 ## Laptop → phone never publishes on KDE/KWin

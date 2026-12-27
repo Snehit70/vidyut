@@ -50,7 +50,7 @@ Build packages from this tree with `bun run build:relay`, `bun run build:shell`,
 
 - A Linux Wayland session. X11 and headless are not supported.
 - `wl-clipboard` 2.3 or newer, so `wl-copy` and `wl-paste` exist. 2.3 added `ext-data-control-v1`, which KDE/KWin needs.
-- ImageMagick is recommended. Phone screenshots often arrive as JPEG, and most Linux apps only paste PNG. The relay re-encodes when `magick` is present.
+- ImageMagick is recommended. Phone screenshots often arrive as JPEG, and most Linux apps only paste PNG. The relay re-encodes when `magick` is present, and faster when `djpeg` (libjpeg-turbo) is too.
 - Bun 1.3.3 to build and test. The installed binary does not need Bun at runtime.
 
 ## Run the relay
