@@ -62,7 +62,9 @@ class ScreenMirrorService : Service() {
     private var rotated = false
     private var displayListener: DisplayManager.DisplayListener? = null
 
-    private val queue = ArrayBlockingQueue<Frame>(QUEUE_FRAMES)
+    // Set before the encoder and sender threads start.
+    private var frameRate = EncoderSize.DEFAULT_FRAME_RATE
+    private var queue = ArrayBlockingQueue<Frame>(QUEUE_FRAMES)
 
     // A laptop that sleeps or leaves the network does not close the socket, and
     // TCP takes many minutes to give up. Do not capture the screen that long.
@@ -123,6 +125,11 @@ class ScreenMirrorService : Service() {
             return START_NOT_STICKY
         }
         this.projection = projection
+        frameRate = intent.getIntExtra(EXTRA_FRAME_RATE, EncoderSize.DEFAULT_FRAME_RATE)
+            .coerceIn(EncoderSize.DEFAULT_FRAME_RATE, MAX_FRAME_RATE)
+        // The same stretch of time at every rate, so a short Wi-Fi hiccup does
+        // not cost more frames at a higher one.
+        queue = ArrayBlockingQueue(QUEUE_FRAMES * frameRate / EncoderSize.DEFAULT_FRAME_RATE)
         projection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 finish("capture_revoked")
@@ -178,7 +185,7 @@ class ScreenMirrorService : Service() {
                 }
                 val fresh = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
                 codec = fresh
-                fresh.configure(encoderFormat(size), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                fresh.configure(encoderFormat(size, supportedRate(fresh, size)), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 val surface = fresh.createInputSurface()
                 fresh.start()
                 this.encoder = fresh
@@ -234,16 +241,30 @@ class ScreenMirrorService : Service() {
         }
     }
 
-    private fun encoderFormat(size: EncoderSize): MediaFormat =
+    /** The chosen rate, or the most this phone's encoder takes at [size]. */
+    private fun supportedRate(codec: MediaCodec, size: EncoderSize): Int {
+        val most = try {
+            codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .videoCapabilities
+                ?.getSupportedFrameRatesFor(size.width, size.height)
+                ?.upper
+                ?.toInt()
+        } catch (_: IllegalArgumentException) {
+            null
+        } ?: return frameRate
+        return minOf(frameRate, maxOf(most, EncoderSize.DEFAULT_FRAME_RATE))
+    }
+
+    private fun encoderFormat(size: EncoderSize, frameRate: Int): MediaFormat =
         MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, size.width, size.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, size.bitRate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+            setInteger(MediaFormat.KEY_BIT_RATE, size.bitRate(frameRate))
+            setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 // KEY_FRAME_RATE only guides the bit rate. Without this cap a
                 // 120 Hz screen is encoded, sealed and sent at up to 120 fps.
-                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, FRAME_RATE.toFloat())
+                setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, frameRate.toFloat())
             }
             // A still screen produces no frames; repeat the last one so the
             // laptop window catches up after a drop.
@@ -479,8 +500,10 @@ class ScreenMirrorService : Service() {
         private const val TAG = "VidyutScreenMirror"
         private const val CHANNEL_ID = "vidyut_screen_mirror"
         private const val NOTIFICATION_ID = 4130
+
+        /** Frames that may wait at the default rate: a fifth of a second. */
         private const val QUEUE_FRAMES = 6
-        private const val FRAME_RATE = 30
+        private const val MAX_FRAME_RATE = 120
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val STALL_CHECK_MS = 2_000L
         private const val STALL_LIMIT_MS = 10_000L
@@ -490,6 +513,7 @@ class ScreenMirrorService : Service() {
         internal const val EXTRA_DATA = "data"
         internal const val EXTRA_URL = "url"
         internal const val EXTRA_KEY = "key"
+        internal const val EXTRA_FRAME_RATE = "frameRate"
 
         @Volatile
         var running = false
@@ -499,12 +523,20 @@ class ScreenMirrorService : Service() {
         @Volatile
         internal var listener: ((Map<String, Any>) -> Unit)? = null
 
-        internal fun start(context: Context, resultCode: Int, data: Intent, url: String, key: String) {
+        internal fun start(
+            context: Context,
+            resultCode: Int,
+            data: Intent,
+            url: String,
+            key: String,
+            frameRate: Int,
+        ) {
             val intent = Intent(context, ScreenMirrorService::class.java)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
                 .putExtra(EXTRA_DATA, data)
                 .putExtra(EXTRA_URL, url)
                 .putExtra(EXTRA_KEY, key)
+                .putExtra(EXTRA_FRAME_RATE, frameRate)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

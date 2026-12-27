@@ -826,6 +826,8 @@ class _PairingScreenState extends State<PairingScreen>
           pairing: pairing,
           connectionFactory: widget.relayConnectionFactory,
           mirror: _screenMirror,
+          frameRate:
+              (await widget.appSettingsRepository.load()).mirrorFrameRate,
         ).toggle();
       } catch (error) {
         final message = screenMirrorFailureMessage(error);

@@ -87,10 +87,18 @@ class ScreenMirror {
     return await _methods.invokeMethod<bool>('isRunning') ?? false;
   }
 
-  /// Starts the stream to [url] sealed with [key] (base64, 32 bytes). Needs
-  /// a fresh [requestConsent] grant.
-  Future<void> start({required String url, required String key}) {
-    return _methods.invokeMethod<void>('start', {'url': url, 'key': key});
+  /// Starts the stream to [url] sealed with [key] (base64, 32 bytes), at up to
+  /// [frameRate] frames a second. Needs a fresh [requestConsent] grant.
+  Future<void> start({
+    required String url,
+    required String key,
+    int frameRate = 30,
+  }) {
+    return _methods.invokeMethod<void>('start', {
+      'url': url,
+      'key': key,
+      'frameRate': frameRate,
+    });
   }
 
   Future<void> stop() => _methods.invokeMethod<void>('stop');

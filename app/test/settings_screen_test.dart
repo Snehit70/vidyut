@@ -216,6 +216,36 @@ void main() {
     },
   );
 
+  testWidgets('the mirror frame rate starts at 30 and can be raised', (
+    tester,
+  ) async {
+    AppSettings? saved;
+    tester.view.physicalSize = const Size(800, 4000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildVidyutTheme(),
+        home: SettingsScreen(
+          settings: const AppSettings(),
+          onChanged: (next) async => saved = next,
+          paired: true,
+          onMirrorScreen: () {},
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.textContaining('30 fps.'), findsOneWidget);
+
+    await tester.tap(find.text('Mirror frame rate'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('60 fps'));
+    await tester.pumpAndSettle();
+
+    expect(saved?.mirrorFrameRate, 60);
+    expect(find.textContaining('60 fps.'), findsOneWidget);
+  });
+
   testWidgets('theme is one tap on an inline choice', (tester) async {
     AppSettings? saved;
     await tester.pumpWidget(

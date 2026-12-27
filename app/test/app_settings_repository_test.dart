@@ -49,6 +49,21 @@ void main() {
     );
   });
 
+  test(
+    'keeps the mirror frame rate, and 30 for anything not offered',
+    () async {
+      final storage = MemoryAppSettingsStorage();
+      final repository = AppSettingsRepository(storage);
+      expect((await repository.load()).mirrorFrameRate, 30);
+
+      await repository.save(const AppSettings(mirrorFrameRate: 120));
+      expect((await repository.load()).mirrorFrameRate, 120);
+
+      await storage.write('vidyut.settings.mirrorFrameRate', '500');
+      expect((await repository.load()).mirrorFrameRate, 30);
+    },
+  );
+
   test('tracks the one-time MIUI clipboard hint flag', () async {
     final storage = MemoryAppSettingsStorage();
     final repository = AppSettingsRepository(storage);
